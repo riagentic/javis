@@ -3824,9 +3824,9 @@ public class ClaimListener implements MessageListener { public void onMessage(Me
     }
 
     #[test]
-    fn all_seven_examples_analyze_richly() {
+    fn all_ten_examples_analyze_richly() {
         let projects = all_examples();
-        assert_eq!(projects.len(), 7, "seven enterprise examples");
+        assert_eq!(projects.len(), 10, "ten enterprise examples");
         for p in &projects {
             assert!(p.stats.entities >= 4, "{} entities: {}", p.name, p.stats.entities);
             assert!(p.stats.relations >= 4, "{} relations: {}", p.name, p.stats.relations);
@@ -3840,8 +3840,8 @@ public class ClaimListener implements MessageListener { public void onMessage(Me
         }
         let spring = projects.iter().filter(|p| p.framework.starts_with("Spring Boot")).count();
         let jakarta = projects.iter().filter(|p| p.framework.starts_with("Jakarta EE")).count();
-        assert_eq!(spring, 6);
-        assert_eq!(jakarta, 1);
+        assert_eq!(spring, 8);
+        assert_eq!(jakarta, 2);
         let oms = projects.iter().find(|p| p.name.contains("Retail")).unwrap();
         assert!(oms.messages.iter().any(|m| m.kind == "RabbitMQ"));
         assert!(oms.build_tool == "Gradle");
@@ -3849,6 +3849,16 @@ public class ClaimListener implements MessageListener { public void onMessage(Me
         assert!(insurance.messages.iter().any(|m| m.kind == "JMS"));
         let trading = projects.iter().find(|p| p.name.contains("Trading")).unwrap();
         assert_eq!(trading.database, "Oracle");
+        let portal = projects.iter().find(|p| p.name.contains("Real Estate")).unwrap();
+        assert_eq!(portal.database, "PostgreSQL");
+        assert!(portal.messages.iter().any(|m| m.kind == "Kafka"));
+        let eshop = projects.iter().find(|p| p.name.contains("eShop")).unwrap();
+        assert!(eshop.framework.starts_with("Jakarta EE 11"), "{}", eshop.framework);
+        assert_eq!(eshop.database, "MySQL");
+        assert!(eshop.messages.iter().any(|m| m.kind == "JMS"));
+        let orbital = projects.iter().find(|p| p.name.contains("Orbital")).unwrap();
+        assert_eq!(orbital.database, "PostgreSQL");
+        assert!(orbital.messages.iter().any(|m| m.kind == "Kafka"));
     }
 
     #[test]

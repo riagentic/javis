@@ -2916,7 +2916,7 @@ async fn blocking_read_tail(_log_path: String) -> Result<String, String> {
 
 #[aio::methods]
 impl Javis {
-    /// First-run seeding: load the seven enterprise examples.
+    /// First-run seeding: load the ten enterprise examples.
     pub fn boot(&mut self) {
         if self.booted && !self.projects.is_empty() {
             return;
@@ -2972,7 +2972,7 @@ impl Javis {
         {
             self.active = first.id.clone();
         }
-        self.notice = "Restored the seven built-in examples".into();
+        self.notice = "Restored the ten built-in examples".into();
     }
 
     pub fn set_view(&mut self, view: String) {
@@ -4359,10 +4359,10 @@ mod tests {
     }
 
     #[test]
-    fn boot_loads_seven_examples() {
+    fn boot_loads_ten_examples() {
         let (_t, h) = seeded();
-        assert_eq!(h.state().projects.len(), 7);
-        assert_eq!(h.state().projects.iter().filter(|p| p.source == "builtin").count(), 7);
+        assert_eq!(h.state().projects.len(), 10);
+        assert_eq!(h.state().projects.iter().filter(|p| p.source == "builtin").count(), 10);
         assert!(!h.state().active.is_empty());
         assert_eq!(h.state().view, "overview");
         for p in &h.state().projects {
@@ -4385,7 +4385,7 @@ mod tests {
         assert!(h.state().run_project.is_empty());
         assert!(h.state().run_status.is_empty());
         assert!(h.state().run_log.is_empty());
-        assert_eq!(h.state().notice, "Reopened Core Banking Ledger — 7 projects ready");
+        assert_eq!(h.state().notice, "Reopened Core Banking Ledger — 10 projects ready");
     }
 
     #[test]

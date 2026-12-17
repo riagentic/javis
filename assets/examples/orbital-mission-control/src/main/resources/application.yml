@@ -1,0 +1,25 @@
+server:
+  port: 8090
+spring:
+  application:
+    name: orbital-mission-control
+  datasource:
+    url: jdbc:postgresql://localhost:5432/orbitaldb
+    username: mission
+    password: ${DB_PASSWORD}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate.dialect: org.hibernate.dialect.PostgreSQLDialect
+    open-in-view: false
+  kafka:
+    bootstrap-servers: localhost:9092
+    consumer:
+      group-id: orbital-telemetry
+      auto-offset-reset: earliest
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics,info

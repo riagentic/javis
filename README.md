@@ -10,7 +10,7 @@ Java EE / Jakarta EE or Spring Boot project and turns it into an interactive vis
 - **Right inspector**: contextual properties and editing for the current selection — rename entities/fields/beans/tables/columns,
   toggle nullable/unique/generated, edit table/config values, jump to source, open endpoint flows.
 
-## Seven built-in enterprise examples
+## Ten built-in enterprise examples
 
 1. **Core Banking Ledger** — Spring Boot, PostgreSQL, JPA/Hibernate, Kafka (double-entry ledger, accounts, cards).
 2. **Payments Hub (ISO 20022)** — Spring Boot, PostgreSQL, Kafka payment lifecycle, batches/beneficiaries.
@@ -19,6 +19,9 @@ Java EE / Jakarta EE or Spring Boot project and turns it into an interactive vis
 5. **Retail Order Management** — Spring Boot (Gradle), PostgreSQL, RabbitMQ topic exchange, orders/items/shipments.
 6. **Loan Origination System** — Spring Boot, PostgreSQL, RabbitMQ credit checks + Kafka disbursement, lending model.
 7. **Real-time Fraud Detection** — Spring Boot, PostgreSQL, Kafka streaming transactions/alerts, rules & cases.
+8. **Real Estate Portal** — Spring Boot, PostgreSQL, JPA/Hibernate, Kafka eventing for listings, buyer inquiries and viewing appointments.
+9. **eShop (Jakarta EE)** — Jakarta EE 11 on WildFly, JAX-RS, EJB/CDI, JPA on MySQL, JMS order queue.
+10. **Orbital Mission Control** — Spring Boot, PostgreSQL, JPA/Hibernate, Kafka telemetry/anomaly streams, REST mission control API.
 
 Each example is real Java source, config, build files and SQL embedded from `assets/examples/`.
 

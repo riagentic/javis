@@ -1,0 +1,25 @@
+server:
+  port: 8088
+spring:
+  application:
+    name: real-estate-portal
+  datasource:
+    url: jdbc:postgresql://localhost:5432/realestatedb
+    username: portal
+    password: ${DB_PASSWORD}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate.dialect: org.hibernate.dialect.PostgreSQLDialect
+    open-in-view: false
+  kafka:
+    bootstrap-servers: localhost:9092
+    consumer:
+      group-id: real-estate-portal
+      auto-offset-reset: earliest
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics,info

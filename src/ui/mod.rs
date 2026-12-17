@@ -356,7 +356,7 @@ fn Center() -> View {
                     div { class: "empty-state",
                         div { class: "empty-icon", "✦" }
                         h3 { "Open a Java project" }
-                        p { "Scan a local folder or pick one of the seven built-in enterprise examples on the left." }
+                        p { "Scan a local folder or pick one of the ten built-in enterprise examples on the left." }
                     }
                 }
             },
