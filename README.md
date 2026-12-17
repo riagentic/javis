@@ -1,25 +1,47 @@
-# javis
+# Javis — Visual Java / Jakarta EE / Spring Boot Guru
 
-An [aio-rs](https://github.com/riagentic/aio-rs) app (app): a desktop window on a saved cell.
+A local-first **aio-rs** desktop app (Rust views, Rust/WASM capable, packaged on Electron by aio-rs) that reads any Java,
+Java EE / Jakarta EE or Spring Boot project and turns it into an interactive visual model:
+
+- **Left bar**: projects (built-in examples + scanned local folders) on top; aspect tabs below
+  (Overview, Entities, ER & Database, Beans & DI, Endpoints, Flows, Messaging, Configuration,
+  Dependencies, Source, Insights).
+- **Center doc**: zoomable/pannable graphs, animated request sequence diagrams, code explorer, editable config rows.
+- **Right inspector**: contextual properties and editing for the current selection — rename entities/fields/beans/tables/columns,
+  toggle nullable/unique/generated, edit table/config values, jump to source, open endpoint flows.
+
+## Seven built-in enterprise examples
+
+1. **Core Banking Ledger** — Spring Boot, PostgreSQL, JPA/Hibernate, Kafka (double-entry ledger, accounts, cards).
+2. **Payments Hub (ISO 20022)** — Spring Boot, PostgreSQL, Kafka payment lifecycle, batches/beneficiaries.
+3. **Trading & Risk Engine** — Spring Boot, Oracle, Kafka market data/risk, positions & instruments.
+4. **Insurance Claims** — Jakarta EE 11 on WildFly, JAX-RS, EJB/CDI, JPA, JMS queue (MDB consumer/producer).
+5. **Retail Order Management** — Spring Boot (Gradle), PostgreSQL, RabbitMQ topic exchange, orders/items/shipments.
+6. **Loan Origination System** — Spring Boot, PostgreSQL, RabbitMQ credit checks + Kafka disbursement, lending model.
+7. **Real-time Fraud Detection** — Spring Boot, PostgreSQL, Kafka streaming transactions/alerts, rules & cases.
+
+Each example is real Java source, config, build files and SQL embedded from `assets/examples/`.
+
+## Analyzer (pure Rust, native + WASM)
+
+`src/analyzer.rs` parses Maven/Gradle builds, Java sources (annotations, classes, fields, methods, bodies),
+Spring/Jakarta annotations, JPA relations, JAX-RS/REST endpoints, Kafka/RabbitMQ/JMS producers & listeners,
+properties/YAML/persistence.xml configs and `schema.sql`, then derives tables/FKs, dependency-injection graph,
+request/sequence flows, insights and stats. No external parser crates, no I/O inside cell methods.
+
+## Editing
+
+- Built-in examples: edits update the live analyzed model (persisted in the app store).
+- Local folders: rename/table/column/bean/config edits also patch source files on disk via effects (`src/lib.rs`).
+- Run & observe (local folders): launches the project's run command detached with a log and shows status/log.
+
+## Run, test, build
 
 ```sh
-ax dev javis                 # the window; a saved edit hot-patches in
-ax test javis                # its tests
-ax build javis               # its installable app (ax build javis --list: every kind)
-ax dev javis --web           # the same window in a browser
-ax build javis --android     # signed APKs for a phone
-ax release javis             # a signed release for its users' updates
+ax dev javis                 # run the desktop app (hot-patch)
+ax test javis                # cell, analyzer and headless TestUi tests
+ax check javis               # format, lint, web build, tests
+ax build javis --smoke       # package + headless smoke
 ```
 
-A fresh clone builds as it is: Cargo.toml takes aio-rs from git (aio-rs v0.7.2), Cargo.lock
-pins its commit. `ax pin` says which; `ax pin <version>` (or `main`, `latest`,
-an aio-rs checkout's folder) moves the app to another.
-Needs: `ax` (aio-rs's install script, or `cargo install --locked --git https://github.com/riagentic/aio-rs aio-rs-cli`),
-then `ax setup` once per machine.
-
-Its version is `[app] version` (major.minor) in aio.toml; each build is
-`major.minor.<commit count>` (`-dirty.<hash>` from uncommitted changes).
-More targets in one `ax build`: `[build] targets` in aio.toml.
-
-The app is `src/lib.rs`; `app/` is its launcher; aio.toml its one config.
-The guide: https://github.com/riagentic/aio-rs/blob/v0.7.2/docs/README.md
+Data lives in the aio-rs app home (`ax data javis`); backups with `ax backup javis`.

@@ -1,0 +1,52 @@
+{
+  "javis": {
+    "fields": {
+      "active": "string",
+      "booted": "bool",
+      "busy": "bool",
+      "notice": "string",
+      "projects": [],
+      "run_log": "string",
+      "run_status": "string",
+      "search": "string",
+      "selection": {
+        "id": "string",
+        "kind": "string"
+      },
+      "view": "string"
+    },
+    "methods": [
+      "boot",
+      "resume",
+      "restore_examples",
+      "set_view",
+      "select",
+      "focus",
+      "clear_selection",
+      "set_search",
+      "set_active",
+      "scan_path",
+      "scanned",
+      "refresh_project",
+      "remove_project",
+      "rename_entity",
+      "rename_field",
+      "set_table_name",
+      "set_column_name",
+      "set_field_prop",
+      "rename_bean",
+      "update_config",
+      "patched",
+      "open_endpoint_flow",
+      "open_source",
+      "jump_issue",
+      "run_project",
+      "run_started",
+      "read_run_log",
+      "run_log_loaded",
+      "clear_run"
+    ],
+    "retired": [],
+    "version": 1
+  }
+}

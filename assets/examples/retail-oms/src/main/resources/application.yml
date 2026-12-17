@@ -1,0 +1,19 @@
+server:
+  port: 8085
+spring:
+  application:
+    name: retail-oms
+  datasource:
+    url: jdbc:postgresql://localhost:5432/omsdb
+    username: oms
+    password: ${DB_PASSWORD}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate.dialect: org.hibernate.dialect.PostgreSQLDialect
+  rabbitmq:
+    host: localhost
+    port: 5672
+    username: oms
+    password: ${RABBIT_PASSWORD}

@@ -1,0 +1,333 @@
+//! The app shell: macOS-style header, split left sidebar, center doc, right inspector, status bar.
+
+use crate::VIEWS;
+use crate::model::Project;
+use crate::prelude::*;
+use crate::ui::util::*;
+use aio::kit::{Modal, Tone, toast};
+
+mod inspector;
+mod util;
+mod views;
+
+pub use inspector::Inspector;
+pub use views::ViewHost;
+
+#[component]
+pub fn Shell() -> View {
+    let open_dialog = signal(|| false);
+    rsx! {
+        div { class: "javis-app",
+            Header { open_dialog: open_dialog }
+            div { class: "workspace",
+                aside { class: "sidebar left", "aria-label": "Projects and aspects",
+                    ProjectsPanel { open_dialog: open_dialog }
+                    AspectsPanel {}
+                }
+                main { class: "doc", "data-t": "doc-area",
+                    Center {}
+                }
+                aside { class: "sidebar right", "aria-label": "Inspector",
+                    RightPanel {}
+                }
+            }
+            StatusBar {}
+            OpenProjectModal { open_dialog: open_dialog }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ header
+
+#[component]
+fn Header(open_dialog: Signal<bool>) -> View {
+    let projects = part(|s| &s.projects);
+    let active = part(|s| &s.active);
+    let search = part(|s| &s.search);
+    let busy = part(|s| &s.busy);
+    let current = memo(move || projects.with(|ps| ps.iter().find(|p| p.id == active.get()).cloned()));
+    let match_count = memo(move || {
+        let q = search.get();
+        if q.trim().is_empty() {
+            return 0usize;
+        }
+        active.with(|id| projects.with(|ps| ps.iter().find(|p| p.id == *id).map(|p| match_count(p, &q)).unwrap_or(0)))
+    });
+    rsx! {
+        header { class: "topbar", "data-t": "topbar",
+            div { class: "brand",
+                div { class: "brand-mark",
+                    svg { width: "26", height: "26", view_box: "0 0 32 32", fill: "none",
+                        rect { x: "2", y: "2", width: "28", height: "28", rx: "8", fill: "url(#jg)" }
+                        path { d: "M11 10v9.5c0 2.6-1.5 4-4 4", stroke: "white", stroke_width: "2.6", stroke_linecap: "round" }
+                        path { d: "M17 11l4.5 5.2L26 11v11", stroke: "white", stroke_width: "2.6", stroke_linecap: "round", stroke_linejoin: "round" }
+                        defs { linearGradient { id: "jg", x1: "0", y1: "0", x2: "32", y2: "32", linear_gradient_units: "userSpaceOnUse",
+                            stop { offset: "0", stop_color: "#6ea8fe" }
+                            stop { offset: "1", stop_color: "#b197fc" }
+                        } }
+                    }
+                }
+                div { class: "brand-text",
+                    span { class: "brand-name", "Javis" }
+                    span { class: "brand-sub", "Visual Java Guru" }
+                }
+            }
+            div { class: "topbar-context",
+                {match current.get() {
+                    Some(p) => rsx! {
+                        span { class: format!("fw-badge small {}", framework_class(&p)), "{framework_short(&p)}" }
+                        div { class: "context-text",
+                            span { class: "context-name", "{p.name}" }
+                            span { class: "context-path", "{p.path}" }
+                        }
+                    },
+                    None => rsx! { span { class: "context-name", "No project" } },
+                }}
+            }
+            div { class: "search-wrap",
+                span { class: "search-icon", "⌕" }
+                input {
+                    class: "global-search", "data-t": "global-search", r#type: "search", "aria-label": "Search entities, fields, beans, endpoints and configuration",
+                    placeholder: "Search entities, fields, beans, endpoints, config…",
+                    value: "{search}",
+                    oninput: move |e| act!(set_search(e.value())),
+                }
+                if !search.get().trim().is_empty() {
+                    span { class: "match-pill", "{match_count} match" }
+                    button { class: "search-clear", "data-t": "clear-search", "aria-label": "Clear search", onclick: move |_| act!(set_search(String::new())), "×" }
+                }
+            }
+            div { class: "topbar-actions",
+                if busy.get() {
+                    span { class: "busy-pill", span { class: "spinner-dot" } "Scanning…" }
+                }
+                {match current.get() {
+                    Some(p) if p.source == "disk" => {
+                        let pid = p.id.clone();
+                        rsx! { button { class: "icon-btn", title: "Rescan local project", "data-t": "refresh-project", onclick: move |_| { let id = pid.clone(); if act!(refresh_project(id)).is_some() { toast("Refreshing project from disk…", Tone::Info); } }, "⟳" } }
+                    }
+                    _ => rsx! {},
+                }}
+                button { class: "btn primary small", "data-t": "open-project", onclick: move |_| open_dialog.set(true), "＋ Open folder" }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ left: projects
+
+#[component]
+fn ProjectsPanel(open_dialog: Signal<bool>) -> View {
+    let projects = part(|s| &s.projects);
+
+    rsx! {
+        section { class: "left-pane projects-pane", "data-t": "projects-panel",
+            div { class: "pane-head",
+                span { class: "pane-title", "Projects" }
+                span { class: "count-badge", "{projects.with(|p| p.len())}" }
+                button { class: "mini-icon-btn", title: "Open project folder", "data-t": "open-project-mini", onclick: move |_| open_dialog.set(true), "＋" }
+            }
+            div { class: "project-list",
+                for p in projects.get() {
+                    ProjectRow { key: "{p.id}", project: p }
+                }
+            }
+            div { class: "pane-foot",
+                button { class: "ghost-btn", "data-t": "restore-examples", disabled: projects.with(|ps| ps.iter().filter(|p| p.source == "builtin").count()) >= 7, onclick: move |_| act!(restore_examples()), "Restore built-in examples" }
+            }
+        }
+    }
+}
+
+#[component]
+fn ProjectRow(project: Project) -> View {
+    let active = part(|s| &s.active);
+    let p = project;
+    let pid = p.id.clone();
+    let disk = p.source == "disk";
+    rsx! {
+        div { class: format!("project-row{}", if p.id == active.get() { " active" } else { "" }),
+            button { class: "project-main", "data-t": format!("project-{}", p.id), onclick: move |_| act!(set_active(pid.clone())),
+                span { class: format!("project-avatar {}", framework_class(&p)), "{framework_short(&p)}" }
+                div { class: "project-info",
+                    span { class: "project-name", "{p.name}" }
+                    span { class: "project-sub", "{p.framework} · {p.database}" }
+                }
+                if p.id == active.get() { span { class: "active-dot" } }
+            }
+            if disk {
+                button { class: "project-remove", title: "Remove project", onclick: { let id = p.id.clone(); move |_| { if act!(remove_project(id.clone())).is_some() { toast("Project removed", Tone::Info); } } }, "×" }
+            }
+        }
+    }
+}
+
+#[component]
+fn AspectTab(id: String, label: String, icon: String) -> View {
+    let projects = part(|s| &s.projects);
+    let active = part(|s| &s.active);
+    let view = part(|s| &s.view);
+    let current = memo(move || projects.with(|ps| ps.iter().find(|p| p.id == active.get()).cloned()));
+    let id_count = id.clone();
+    let count = memo(move || view_count(current.get().as_ref(), &id_count));
+    let id_click = id.clone();
+    rsx! {
+        button { class: format!("aspect-tab{}", if view.get() == id { " active" } else { "" }), "data-t": format!("nav-{id}"), onclick: move |_| act!(set_view(id_click.clone())),
+            span { class: "aspect-icon", "{icon}" }
+            span { class: "aspect-label", "{label}" }
+            if !count.get().is_empty() && count.get() != "0" { span { class: "aspect-count", "{count}" } }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ left: aspect tabs
+
+#[component]
+fn AspectsPanel() -> View {
+    rsx! {
+        nav { class: "left-pane aspects-pane", "aria-label": "App aspects", "data-t": "aspects-panel",
+            div { class: "pane-head",
+                span { class: "pane-title", "Aspects" }
+                span { class: "pane-hint", "Explore & edit" }
+            }
+            div { class: "aspect-list",
+                for (id, label, icon) in VIEWS.iter() {
+                    AspectTab { key: "{id}", id: (*id).to_string(), label: (*label).to_string(), icon: (*icon).to_string() }
+                }
+            }
+            div { class: "pane-foot aspects-foot",
+                div { class: "legend-mini",
+                    span { class: "legend-item", span { class: "legend-dot k-controller" } "Web" }
+                    span { class: "legend-item", span { class: "legend-dot k-service" } "Service" }
+                    span { class: "legend-item", span { class: "legend-dot k-repo" } "Data" }
+                    span { class: "legend-item", span { class: "legend-dot k-msg" } "Messaging" }
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ center host
+
+#[component]
+fn Center() -> View {
+    let projects = part(|s| &s.projects);
+    let active = part(|s| &s.active);
+    let view = part(|s| &s.view);
+    let search = part(|s| &s.search);
+    let current = memo(move || projects.with(|ps| ps.iter().find(|p| p.id == active.get()).cloned()));
+    rsx! {
+        {match current.get() {
+            Some(p) => {
+                let v = view.get();
+                let q = search.get();
+                rsx! { ViewHost { key: "{v}", project: p.clone(), view: v.clone(), search: q } }
+            }
+            None => rsx! {
+                div { class: "view empty-project",
+                    div { class: "empty-state",
+                        div { class: "empty-icon", "✦" }
+                        h3 { "Open a Java project" }
+                        p { "Scan a local folder or pick one of the seven built-in enterprise examples on the left." }
+                    }
+                }
+            },
+        }}
+    }
+}
+
+// ------------------------------------------------------------------ right: inspector host
+
+#[component]
+fn RightPanel() -> View {
+    let projects = part(|s| &s.projects);
+    let active = part(|s| &s.active);
+    let current = memo(move || projects.with(|ps| ps.iter().find(|p| p.id == active.get()).cloned()));
+    rsx! {
+        Inspector { project: current.get() }
+    }
+}
+
+// ------------------------------------------------------------------ status bar
+
+#[component]
+fn StatusBar() -> View {
+    let notice = part(|s| &s.notice);
+    let busy = part(|s| &s.busy);
+    let projects = part(|s| &s.projects);
+    let active = part(|s| &s.active);
+    let current = memo(move || projects.with(|ps| ps.iter().find(|p| p.id == active.get()).cloned()));
+    rsx! {
+        footer { class: "statusbar",
+            div { class: "status-left",
+                span { class: format!("status-dot{}", if busy.get() { " busy" } else { " ok" }) }
+                span { class: "status-text", "data-t": "notice", "{notice}" }
+            }
+            div { class: "status-right",
+                {match current.get() {
+                    Some(p) => rsx! { span { class: "status-chip", "{p.stats.files} files · {p.stats.loc} LOC" } },
+                    None => rsx! {},
+                }}
+                span { class: "status-chip", "Local · offline" }
+                span { class: "status-chip", "Javis 0.1" }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ open project modal
+
+#[component]
+fn OpenProjectModal(open_dialog: Signal<bool>) -> View {
+    let path = signal(String::new);
+    let supported = [
+        "Spring Boot",
+        "Jakarta EE",
+        "Quarkus",
+        "Plain Java",
+        "Maven",
+        "Gradle",
+        "JPA / Hibernate",
+        "Kafka",
+        "RabbitMQ",
+        "JMS",
+    ];
+    rsx! {
+        Modal {
+            open: open_dialog.get(),
+            title: "Open a Java project folder",
+            onclose: move |_| open_dialog.set(false),
+            footer: rsx! {
+                button { class: "btn", "data-t": "cancel-open", onclick: move |_| open_dialog.set(false), "Cancel" }
+                button { class: "btn primary", "data-t": "scan-folder", disabled: path.get().trim().is_empty(), onclick: move |_| {
+                    let p = path.get().trim().to_string();
+                    if p.is_empty() {
+                        toast("Enter a folder path first", Tone::Error);
+                        return;
+                    }
+                    if act!(scan_path(p.clone())).is_some() {
+                        open_dialog.set(false);
+                        toast(format!("Scanning {p}…"), Tone::Info);
+                    }
+                }, "Scan project" }
+            },
+            div { class: "open-modal",
+                p { class: "modal-desc", "Point Javis at any local Java, Jakarta EE / Java EE or Spring Boot project. It reads build files, Java sources, JPA annotations, SQL schemas, configs and messaging bindings — entirely offline." }
+                label { class: "field-label", "Project folder path" }
+                input {
+                    class: "edit-input large", "data-t": "project-path-input", "aria-label": "Project folder path",
+                    placeholder: "/home/you/projects/my-bank-app  or  ~/work/orders",
+                    value: "{path}",
+                    oninput: move |e| path.set(e.value()),
+                }
+                div { class: "modal-tags",
+                    for s in supported { span { key: "{s}", class: "tag soft", "{s}" } }
+                }
+                div { class: "modal-note",
+                    span { "◎ " }
+                    "Built-in examples live in memory; scanned folders are read from and patched directly on disk."
+                }
+            }
+        }
+    }
+}

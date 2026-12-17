@@ -1,0 +1,22 @@
+server:
+  port: 8086
+spring:
+  application:
+    name: loan-origination
+  datasource:
+    url: jdbc:postgresql://localhost:5432/loandb
+    username: loans
+    password: ${DB_PASSWORD}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate.dialect: org.hibernate.dialect.PostgreSQLDialect
+  rabbitmq:
+    host: localhost
+    port: 5672
+    virtual-host: /loans
+  kafka:
+    bootstrap-servers: localhost:9092
+    consumer:
+      group-id: underwriting

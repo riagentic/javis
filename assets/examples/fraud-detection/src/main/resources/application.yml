@@ -1,0 +1,19 @@
+server:
+  port: 8087
+spring:
+  application:
+    name: fraud-detection
+  datasource:
+    url: jdbc:postgresql://localhost:5432/frauddb
+    username: fraud
+    password: ${DB_PASSWORD}
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate.dialect: org.hibernate.dialect.PostgreSQLDialect
+  kafka:
+    bootstrap-servers: localhost:9092
+    consumer:
+      group-id: fraud-scoring
+      auto-offset-reset: latest
