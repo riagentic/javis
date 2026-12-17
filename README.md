@@ -1,5 +1,7 @@
 # Javis — Visual Java / Jakarta EE / Spring Boot Guru
 
+[Repository](https://github.com/riagentic/javis) · MIT License (see [LICENSE](LICENSE)) · [Changelog](CHANGELOG.md)
+
 A local-first **aio-rs** desktop app (Rust views, Rust/WASM capable, packaged on Electron by aio-rs) that reads any Java,
 Java EE / Jakarta EE or Spring Boot project and turns it into an interactive visual model:
 
@@ -47,6 +49,9 @@ ax dev javis                 # run the desktop app (hot-patch)
 ax test javis                # cell, analyzer and headless TestUi tests
 ax check javis               # format, lint, web build, tests
 ax build javis --smoke       # package + headless smoke
+ax check javis --release     # full release gate (fmt, lint, web, tests, sizes, smoke)
 ```
+
+Release versions follow SemVer and match git tags; see [CHANGELOG.md](CHANGELOG.md).
 
 Data lives in the aio-rs app home (`ax data javis`); backups with `ax backup javis`.

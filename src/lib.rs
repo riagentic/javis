@@ -5134,6 +5134,77 @@ mod tests {
     }
 
     #[test]
+    fn ui_renders_new_examples_across_views() {
+        let mut ui = TestUi::new(App);
+        ui.until_contains("projects-panel", "Orbital Mission Control");
+        let cases = [
+            (
+                "real-estate-portal",
+                "Real Estate Portal",
+                "Listing",
+                "listing",
+                "ListingService",
+                "/api/listings",
+                "listings.published",
+                "server.port",
+                "spring-kafka",
+                "Listing.java",
+            ),
+            (
+                "eshop",
+                "eShop",
+                "Product",
+                "product",
+                "ProductService",
+                "/products",
+                "java:/jms/queue/orders",
+                "eshop.datasource.url",
+                "jakarta.jakartaee-api",
+                "Product.java",
+            ),
+            (
+                "orbital-mission-control",
+                "Orbital Mission Control",
+                "Mission",
+                "mission",
+                "MissionService",
+                "/api/missions",
+                "telemetry.incoming",
+                "server.port",
+                "spring-kafka",
+                "Mission.java",
+            ),
+        ];
+        for (slug, title, entity, table, bean, endpoint, message, config, dep, source) in cases {
+            ui.click(&format!("project-example-{slug}"));
+            ui.until_contains("doc-area", title);
+            ui.click("nav-entities");
+            ui.until_contains("entities-canvas", entity);
+            ui.click("nav-er");
+            ui.until_contains("er-canvas", table);
+            ui.click("nav-beans");
+            ui.until_contains("beans-canvas", bean);
+            ui.click("nav-endpoints");
+            ui.until_contains("doc-area", endpoint);
+            ui.click("nav-flows");
+            ui.until_contains("sequence-canvas", "Client");
+            ui.click("nav-messaging");
+            ui.until_contains("messaging-canvas", message);
+            ui.click("nav-config");
+            ui.until_contains("doc-area", config);
+            ui.click("nav-dependencies");
+            ui.until_contains("doc-area", dep);
+            ui.click("nav-source");
+            ui.until_contains("doc-area", source);
+            ui.click("nav-issues");
+            ui.settle();
+            assert!(ui.present("doc-area"), "{slug} issues view renders");
+            ui.click("nav-overview");
+            ui.until_contains("doc-area", title);
+        }
+    }
+
+    #[test]
     fn ui_disk_run_controls_follow_run_status() {
         let dir = std::env::temp_dir().join(format!("javis-ui-run-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

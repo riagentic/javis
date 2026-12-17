@@ -5,12 +5,18 @@ members = [".", "app"]
 [workspace.package]
 edition = "2024"
 publish = false
+license = "MIT"
+repository = "https://github.com/riagentic/javis"
+description = "Local visual analyzer for Java, Jakarta EE and Spring Boot projects"
 
 [package]
 name = "javis"
 version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
+description.workspace = true
 
 # aio-rs from git: a clone builds anywhere, Cargo.lock pins the commit.
 # `ax pin` says which; `ax pin <version>` moves it.
