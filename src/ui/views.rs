@@ -104,9 +104,23 @@ pub fn OverviewView(project: Project, search: String) -> View {
         p.messages.iter().map(|m| format!("{}:{}", m.kind, m.channel)).collect::<std::collections::HashSet<_>>().len();
     let errors = p.issues.iter().filter(|i| i.severity == "error").count();
     let warns = p.issues.iter().filter(|i| i.severity == "warn").count();
+    let service_backed = p
+        .endpoints
+        .iter()
+        .filter(|ep| {
+            let flow_id = format!("flow:{}", ep.id);
+            p.flows.iter().find(|f| f.id == flow_id).is_some_and(|f| f.steps.iter().any(|s| s.kind == "service"))
+        })
+        .count();
     let pid = p.id.clone();
-    let pid_copy = pid.clone();
+    let pid_log = pid.clone();
+    let pid_stop = pid.clone();
+    let pid_stop_owner = pid.clone();
+    let pid_health = pid.clone();
+    let pid_clear = pid.clone();
     let run_command = p.run_command.clone();
+    let run_status = part(|s| &s.run_status);
+    let run_project = part(|s| &s.run_project);
     rsx! {
         div { class: "view overview-view",
             div { class: "view-scroll",
@@ -133,7 +147,7 @@ pub fn OverviewView(project: Project, search: String) -> View {
                     StatCard { icon: "▣", label: "Entities", value: format!("{}", p.stats.entities), sub: format!("{} relations", p.stats.relations), tone: "tone-blue", view: "entities" }
                     StatCard { icon: "▤", label: "Tables", value: format!("{}", p.stats.tables), sub: format!("{} · SQL", p.database.clone().if_empty("schema")), tone: "tone-teal", view: "er" }
                     StatCard { icon: "⬡", label: "Beans", value: format!("{}", p.stats.beans), sub: format!("{web} web · {svc} svc · {data} data"), tone: "tone-violet", view: "beans" }
-                    StatCard { icon: "⇄", label: "Endpoints", value: format!("{}", p.stats.endpoints), sub: format!("{svc} service-backed"), tone: "tone-green", view: "endpoints" }
+                    StatCard { icon: "⇄", label: "Endpoints", value: format!("{}", p.stats.endpoints), sub: format!("{service_backed} via services"), tone: "tone-green", view: "endpoints" }
                     StatCard { icon: "≡", label: "Flows", value: format!("{}", p.stats.flows), sub: format!("{} traced steps", p.flows.iter().map(|f| f.steps.len()).sum::<usize>()), tone: "tone-amber", view: "flows" }
                     StatCard { icon: "✦", label: "Channels", value: format!("{channel_count}"), sub: format!("{} messages · {} handlers", p.stats.messages, msg_handlers), tone: "tone-pink", view: "messaging" }
                     StatCard { icon: "⚙", label: "Config keys", value: format!("{}", p.stats.configs), sub: format!("{} dependencies", p.stats.dependencies), tone: "tone-slate", view: "config" }
@@ -191,9 +205,11 @@ pub fn OverviewView(project: Project, search: String) -> View {
                         div { class: "card-head", h3 { "Run & observe" } }
                         if p.source == "disk" {
                             div { class: "run-row",
-                                button { class: "btn primary", "data-t": "run-project", onclick: move |_| { let id = pid.clone(); if act!(run_project(id)).is_some() { aio::kit::toast(format!("Launching {}", run_command), aio::kit::Tone::Info); } }, "▶ Run project" }
-                                button { class: "btn", "data-t": "read-run-log", onclick: move |_| { let id = pid_copy.clone(); act!(read_run_log(id)); }, "Refresh log" }
-                                button { class: "btn ghost", onclick: move |_| act!(clear_run()), "Clear" }
+                                button { class: "btn primary", "data-t": "run-project", disabled: run_status.with(|s| s.starts_with("running") || s.starts_with("starting") || s.starts_with("stopping")), onclick: move |_| { let id = pid.clone(); if act!(run_project(id)).is_some() { aio::kit::toast(format!("Launching {}", run_command), aio::kit::Tone::Info); } }, "▶ Run project" }
+                                button { class: "btn", "data-t": "stop-project", disabled: run_status.with(|s| !s.starts_with("running")) || run_project.with({ let id = pid_stop_owner.clone(); move |r| r != &id }), title: "Stop the running process group", onclick: move |_| { let id = pid_stop.clone(); if act!(stop_project(id)).is_some() { aio::kit::toast("Stopping project…", aio::kit::Tone::Info); } }, "■ Stop" }
+                                button { class: "btn", "data-t": "check-health", onclick: move |_| { let id = pid_health.clone(); if act!(check_health(id)).is_some() { aio::kit::toast("Checking health…", aio::kit::Tone::Info); } }, "Check health" }
+                                button { class: "btn", "data-t": "read-run-log", disabled: run_project.with({ let id = pid_log.clone(); move |r| r != &id }), onclick: move |_| { let id = pid_log.clone(); act!(read_run_log(id)); }, "Refresh log" }
+                                button { class: "btn ghost", disabled: run_project.with({ let id = pid_clear.clone(); move |r| r != &id }), onclick: move |_| act!(clear_run()), "Clear" }
                             }
                         } else {
                             div { class: "builtin-note", "Built-in snapshot · scan a local folder in the left panel to run and monitor it live." }
@@ -277,11 +293,12 @@ fn MetaItem(label: String, value: String) -> View {
 
 #[component]
 fn RunStatusPanel(project_id: String, source: String) -> View {
+    let owner = part(|s| &s.run_project);
     let status = part(|s| &s.run_status);
     let log = part(|s| &s.run_log);
-    let _ = (project_id, source);
+    let _ = source;
     rsx! {
-        if !status.get().is_empty() || !log.get().is_empty() {
+        if owner.with(|r| r == &project_id) && (!status.get().is_empty() || !log.get().is_empty()) {
             div { class: "run-panel",
                 if !status.get().is_empty() {
                     div { class: "run-status", span { class: "pulse-dot" } span { "{status}" } }
@@ -890,10 +907,12 @@ fn SequenceDiagram(flow: Flow) -> View {
                             line { key: "lane{i}", x1: "{x:.1}", y1: "74", x2: "{x:.1}", y2: "{height - 20.0:.1}", class: "lifeline" }
                         }
                         for (i, a) in arrows.clone().into_iter().enumerate() {
-                            if a.4 {
-                                path { key: "arr{i}", class: format!("edge-seq {}", a.5), d: format!("M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}", a.0, a.1, a.0 + 58.0, a.1, a.0 + 58.0, a.1 + 22.0, a.0, a.1 + 22.0), marker_end: "url(#arrow-seq)" }
-                            } else {
-                                line { key: "arr{i}", class: format!("edge-seq {}", a.5), x1: format!("{:.1}", a.0), y1: format!("{:.1}", a.1), x2: format!("{:.1}", a.2), y2: format!("{:.1}", a.3), marker_end: "url(#arrow-seq)" }
+                            g { key: "arr{i}",
+                                if a.4 {
+                                    path { class: format!("edge-seq {}", a.5), d: format!("M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}", a.0, a.1, a.0 + 58.0, a.1, a.0 + 58.0, a.1 + 22.0, a.0, a.1 + 22.0), marker_end: "url(#arrow-seq)" }
+                                } else {
+                                    line { class: format!("edge-seq {}", a.5), x1: format!("{:.1}", a.0), y1: format!("{:.1}", a.1), x2: format!("{:.1}", a.2), y2: format!("{:.1}", a.3), marker_end: "url(#arrow-seq)" }
+                                }
                             }
                         }
                     }
@@ -1374,13 +1393,16 @@ fn IssueCard(index: usize, issue: Issue) -> View {
     let sel = part(|s| &s.selection);
     let i = issue;
     let id = i.id.clone();
+    let id_sel = i.id.clone();
     rsx! {
         div { "data-t": format!("issue-{index}"), class: sel.with(|s| format!("issue-card {}{}", severity_class(&i.severity), if s.kind == "issue" && s.id == i.id { " selected" } else { "" })),
-            span { class: format!("sev-badge {}", severity_class(&i.severity)), "{i.severity.to_uppercase()}" }
-            div { class: "issue-body",
-                div { class: "issue-title", "{i.title}" }
-                div { class: "issue-detail", "{i.detail}" }
-                div { class: "issue-target", "target: {i.target_kind} · {i.target_id}" }
+            button { class: "issue-main", onclick: move |_| act!(select("issue".into(), id_sel.clone())),
+                span { class: format!("sev-badge {}", severity_class(&i.severity)), "{i.severity.to_uppercase()}" }
+                div { class: "issue-body",
+                    div { class: "issue-title", "{i.title}" }
+                    div { class: "issue-detail", "{i.detail}" }
+                    div { class: "issue-target", "target: {i.target_kind} · {i.target_id}" }
+                }
             }
             button { class: "btn small", onclick: move |_| act!(jump_issue(id.clone())), "Inspect →" }
         }

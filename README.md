@@ -33,7 +33,9 @@ request/sequence flows, insights and stats. No external parser crates, no I/O in
 
 - Built-in examples: edits update the live analyzed model (persisted in the app store).
 - Local folders: rename/table/column/bean/config edits also patch source files on disk via effects (`src/lib.rs`).
-- Run & observe (local folders): launches the project's run command detached with a log and shows status/log.
+- Run & observe (local folders): launches the project's run command in its own process group with a log, shows status/log,
+  stops the process group safely (SIGTERM, then SIGKILL only if the same project-owned process survives), and checks the
+  configured server port for local health.
 
 ## Run, test, build
 

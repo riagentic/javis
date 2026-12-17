@@ -7,6 +7,7 @@
       "notice": "string",
       "projects": [],
       "run_log": "string",
+      "run_project": "string",
       "run_status": "string",
       "search": "string",
       "selection": {
@@ -42,6 +43,10 @@
       "jump_issue",
       "run_project",
       "run_started",
+      "stop_project",
+      "run_stopped",
+      "check_health",
+      "health_checked",
       "read_run_log",
       "run_log_loaded",
       "clear_run"

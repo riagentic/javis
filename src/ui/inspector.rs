@@ -42,7 +42,8 @@ fn EmptyInspector() -> View {
                     div { span { kbd { "Drag" } } span { "Pan any graph" } }
                     div { span { kbd { "Scroll" } } span { "Zoom at pointer" } }
                     div { span { kbd { "+ − 0" } } span { "Zoom in / out / reset when graph focused" } }
-                    div { span { kbd { "⌘K" } } span { "Search everything (top bar)" } }
+                    div { span { kbd { {crate::ui::mod_key()} } } span { "Search everything (top bar)" } }
+                    div { span { kbd { "Esc" } } span { "Clear the search query" } }
                 }
             }
         }

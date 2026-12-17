@@ -153,6 +153,8 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .match-pill { font-size: 10.5px; color: var(--accent); background: rgba(110, 168, 254, 0.14); border: 1px solid rgba(110, 168, 254, 0.25); padding: 2px 7px; border-radius: 999px; white-space: nowrap; margin-left: 6px; }
 .search-clear { background: transparent; border: none; color: var(--text-3); font-size: 16px; padding: 0 2px 0 6px; line-height: 1; }
 .search-clear:hover { color: var(--text); }
+.search-kbd { font-family: var(--mono); font-size: 10px; color: var(--text-3); border: 1px solid var(--border); border-bottom-width: 2px; background: rgba(255, 255, 255, 0.03); padding: 1px 6px; border-radius: 6px; white-space: nowrap; margin-left: 6px; pointer-events: none; }
+.search-wrap:focus-within .search-kbd { opacity: 0.45; }
 
 .topbar-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; }
 .icon-btn { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 9px; border: 1px solid var(--border); background: rgba(255, 255, 255, 0.04); color: var(--text-2); font-size: 15px; transition: all 0.15s; }
@@ -641,9 +643,9 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .file-row:hover { background: rgba(255, 255, 255, 0.05); color: var(--text); }
 .file-row.active { background: rgba(110, 168, 254, 0.14); border-color: rgba(110, 168, 254, 0.22); color: #e3eeff; }
 .file-row.matched { box-shadow: inset 2px 0 0 var(--amber); }
-.file-icon { color: var(--text-3); font-size: 11px; flex: 0 0 auto; }
+.file-icon { color: #8d98b2; font-size: 11px; flex: 0 0 auto; }
 .file-path { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; text-align: left; }
-.file-lines { color: var(--text-3); font-size: 9px; flex: 0 0 auto; }
+.file-lines { color: #8d98b2; font-size: 9px; flex: 0 0 auto; }
 .source-main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .source-head { flex: 0 0 auto; display: flex; align-items: center; gap: 9px; padding: 9px 13px; border-bottom: 1px solid var(--border); background: rgba(255, 255, 255, 0.02); }
 .source-kind { font-size: 9px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--accent); background: rgba(110, 168, 254, 0.13); padding: 2px 6px; border-radius: 5px; }
@@ -653,7 +655,7 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .code-block { margin: 0; padding: 8px 0 20px; font-family: var(--mono); font-size: 11px; line-height: 1.6; tab-size: 4; }
 .code-line { display: flex; min-height: 18px; padding-right: 16px; }
 .code-line:hover { background: rgba(255, 255, 255, 0.035); }
-.line-no { flex: 0 0 46px; text-align: right; padding-right: 12px; color: rgba(255, 255, 255, 0.22); user-select: none; font-size: 10px; }
+.line-no { flex: 0 0 46px; text-align: right; padding-right: 12px; color: #8d98b2; user-select: none; font-size: 10px; }
 .line-code { flex: 1; white-space: pre; color: #cbd6ec; }
 .code-line.blank .line-code { min-height: 18px; display: inline-block; }
 .hl { background: rgba(255, 212, 59, 0.28); color: #fff6cf; border-radius: 2px; }
@@ -662,6 +664,8 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .issues-list { display: flex; flex-direction: column; gap: 8px; }
 .issue-card { display: flex; align-items: flex-start; gap: 11px; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--border); background: linear-gradient(180deg, rgba(27, 33, 49, 0.86), rgba(19, 24, 37, 0.86)); }
 .issue-card.selected { border-color: rgba(110, 168, 254, 0.55); }
+.issue-main { flex: 1; min-width: 0; display: flex; align-items: flex-start; gap: 11px; padding: 0; border: none; background: transparent; color: inherit; text-align: left; cursor: pointer; }
+.issue-main:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
 .sev-badge { flex: 0 0 auto; padding: 2px 7px; border-radius: 6px; font-size: 9px; font-weight: 800; letter-spacing: 0.04em; }
 .sev-badge.sev-error { background: rgba(255, 107, 122, 0.16); color: #ff9aa5; border: 1px solid rgba(255, 107, 122, 0.28); }
 .sev-badge.sev-warn { background: rgba(255, 212, 59, 0.13); color: #ffe08a; border: 1px solid rgba(255, 212, 59, 0.25); }

@@ -36,6 +36,7 @@ pub struct Javis {
     pub search: String,
     pub busy: bool,
     pub notice: String,
+    pub run_project: String,
     pub run_status: String,
     pub run_log: String,
 }
@@ -46,6 +47,11 @@ impl Javis {
     }
     fn project_mut(&mut self, id: &str) -> Option<&mut Project> {
         self.projects.iter_mut().find(|p| p.id == id)
+    }
+    fn has_active_run(&self) -> bool {
+        self.run_status.starts_with("running")
+            || self.run_status.starts_with("starting")
+            || self.run_status.starts_with("stopping")
     }
 }
 
@@ -168,18 +174,37 @@ fn folder_name(path: &str) -> String {
     if base.is_empty() { "Java Project".into() } else { base.to_string() }
 }
 
-fn patch_table_name(content: &str, old: &str, new: &str) -> String {
-    let needle = format!("\"{old}\"");
-    if content.contains("@Table") && content.contains(&needle) {
-        content.replacen(&needle, &format!("\"{new}\""), 1)
-    } else {
-        content.to_string()
+/// PID recorded in a `running · pid 123 · …` run status.
+fn parse_run_pid(status: &str) -> Option<i32> {
+    if !status.starts_with("running") {
+        return None;
     }
+    let rest = status.split_once("pid ")?.1;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<i32>().ok().filter(|p| *p > 0)
 }
 
-fn patch_column_name(content: &str, old: &str, new: &str) -> String {
+fn patch_table_name(content: &str, old: &str, new: &str) -> String {
+    let Some(pos) = content.find("@Table") else { return content.to_string() };
+    let rest = &content[pos..];
+    let Some(open) = rest.find('(') else { return content.to_string() };
+    let Some(close) = rest[open..].find(')').map(|p| open + p) else { return content.to_string() };
+    let annotation = &rest[..=close];
     let needle = format!("\"{old}\"");
-    if content.contains(&needle) { content.replacen(&needle, &format!("\"{new}\""), 1) } else { content.to_string() }
+    let updated = if annotation.contains(&needle) {
+        annotation.replacen(&needle, &format!("\"{new}\""), 1)
+    } else {
+        let inner = rest[open + 1..close].trim();
+        if inner.contains("name") {
+            return content.to_string();
+        }
+        if inner.is_empty() {
+            format!("{}(name = \"{new}\")", &rest[..open])
+        } else {
+            format!("{}(name = \"{new}\", {inner})", &rest[..open])
+        }
+    };
+    format!("{}{updated}{}", &content[..pos], &rest[close + 1..])
 }
 
 fn patch_config_value(content: &str, key: &str, new_value: &str) -> String {
@@ -231,66 +256,139 @@ fn patch_config_value(content: &str, key: &str, new_value: &str) -> String {
     out
 }
 
+fn find_close_paren(s: &str, open: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' => {
+                let q = b[i];
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    let ch = b[i];
+                    i += 1;
+                    if ch == q {
+                        break;
+                    }
+                }
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn line_has_field_decl(line: &str, field_name: &str) -> bool {
+    let t = line.trim();
+    if t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") {
+        return false;
+    }
+    let b = t.as_bytes();
+    let needle = field_name.as_bytes();
+    let mut i = 0usize;
+    while i + needle.len() <= b.len() {
+        if &b[i..i + needle.len()] == needle {
+            let before_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$');
+            let mut j = i + needle.len();
+            let after_ok = j >= b.len() || !(b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'$');
+            if before_ok && after_ok {
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j >= b.len() || matches!(b[j], b';' | b'=' | b',') {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Set `key = value` on the field's `@Column` annotation, adding one if the field has none.
+/// Handles annotations on preceding lines or inline with the field declaration.
 fn patch_column_attr(content: &str, field_name: &str, key: &str, value: &str) -> String {
-    let lines: Vec<&str> = content.lines().collect();
-    let Some(fi) = lines.iter().position(|l| {
-        let t = l.trim();
-        t.contains(field_name) && (t.ends_with(';') || t.contains(';')) && !t.starts_with("//") && !t.contains('(')
-    }) else {
+    let starts: Vec<usize> = std::iter::once(0).chain(content.match_indices('\n').map(|(i, _)| i + 1)).collect();
+    let line_at = |i: usize| -> &str {
+        let start = starts[i];
+        let end = starts.get(i + 1).map(|e| e.saturating_sub(1)).unwrap_or(content.len());
+        &content[start..end]
+    };
+    let nlines = if content.ends_with('\n') { starts.len().saturating_sub(1) } else { starts.len() };
+    let Some(fi) = (0..nlines).find(|&i| line_has_field_decl(line_at(i), field_name)) else {
         return content.to_string();
     };
-    // find @Column above within same declaration block
-    let mut col_line: Option<usize> = None;
-    let mut start = fi;
-    while start > 0 && fi - start < 12 {
-        start -= 1;
-        let t = lines[start].trim();
-        if t.contains("@Column") {
-            col_line = Some(start);
-            break;
-        }
-        if t.ends_with(';') || t.ends_with('}') || t.ends_with('{') {
-            break;
+    let mut apos: Option<usize> = None;
+    let fi_line = line_at(fi);
+    if let Some(p) = fi_line.find("@Column")
+        && fi_line[p..].contains('(')
+    {
+        apos = Some(starts[fi] + p);
+    }
+    if apos.is_none() {
+        let mut i = fi;
+        let mut scanned = 0usize;
+        while i > 0 && scanned < 12 {
+            i -= 1;
+            scanned += 1;
+            let line = line_at(i);
+            if let Some(p) = line.find("@Column")
+                && line[p..].contains('(')
+            {
+                apos = Some(starts[i] + p);
+                break;
+            }
+            let t = line.trim();
+            if t.ends_with(';') || t.ends_with('}') || t.ends_with('{') {
+                break;
+            }
         }
     }
-    let mut new_lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-    match col_line {
-        Some(ci) => {
-            // find @Column(...) possibly multiline: join until ')' is seen
-            let mut end = ci;
-            while end < new_lines.len() && !new_lines[ci..=end].join(" ").contains(')') {
-                end += 1;
+    match apos {
+        Some(apos) => {
+            let rest = &content[apos..];
+            let Some(open_rel) = rest.find('(') else { return content.to_string() };
+            let open = apos + open_rel;
+            let Some(close) = find_close_paren(content, open) else { return content.to_string() };
+            let inner = content[open + 1..close].trim();
+            let mut parts: Vec<String> =
+                inner.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
+            let mut replaced = false;
+            for p in &mut parts {
+                let pt = p.trim_start();
+                if pt.starts_with(&format!("{key} ")) || pt.starts_with(&format!("{key}=")) {
+                    *p = format!("{key} = {value}");
+                    replaced = true;
+                    break;
+                }
             }
-            if end >= new_lines.len() {
-                return content.to_string();
+            if !replaced {
+                parts.push(format!("{key} = {value}"));
             }
-            let combined = new_lines[ci..=end].join(" ");
-            let Some(op) = combined.find("@Column") else { return content.to_string() };
-            let Some(open_p) = combined[op..].find('(').map(|p| p + op) else { return content.to_string() };
-            let Some(close_p) = combined.rfind(')') else { return content.to_string() };
-            let inner = combined[open_p + 1..close_p].trim();
-            let mut parts: Vec<String> = inner
-                .split(',')
-                .map(|p| p.trim().to_string())
-                .filter(|p| !p.is_empty())
-                .filter(|p| !p.starts_with(&format!("{key} ")) && !p.starts_with(&format!("{key}=")))
-                .collect();
-            parts.push(format!("{key} = {value}"));
-            let indent: String = new_lines[ci].chars().take_while(|c| c.is_whitespace()).collect();
-            let prefix = combined[..open_p].trim_end().trim_start();
-            let replacement = format!("{indent}{prefix}({})", parts.join(", "));
-            new_lines.splice(ci..=end, [replacement]);
+            let name = content[apos..open].trim_end();
+            let updated = format!("{name}({})", parts.join(", "));
+            format!("{}{}{}", &content[..apos], updated, &content[close + 1..])
         }
         None => {
-            let indent: String = new_lines[fi].chars().take_while(|c| c.is_whitespace()).collect();
-            new_lines.insert(fi, format!("{indent}@Column({key} = {value})"));
+            let line_start = starts[fi];
+            let indent: String = content[line_start..].chars().take_while(|c| c.is_whitespace()).collect();
+            format!("{}{indent}@Column({key} = {value})\n{}", &content[..line_start], &content[line_start..])
         }
     }
-    let mut out = new_lines.join("\n");
-    if content.ends_with('\n') {
-        out.push('\n');
-    }
-    out
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -336,8 +434,9 @@ async fn blocking_run(cwd: String, command: String, log_path: String) -> Result<
     let task = move || {
         let _ = std::fs::remove_file(&log_path);
         let log_q = log_path.replace('\'', "'\\''");
+        // setsid puts the command in its own process group so stop can signal the whole tree safely.
         let script =
-            format!("nohup bash -lc '{}' > '{}' 2>&1 < /dev/null & echo $!", command.replace('\'', "'\\''"), log_q);
+            format!("setsid bash -lc '{}' > '{}' 2>&1 < /dev/null & echo $!", command.replace('\'', "'\\''"), log_q);
         let out = std::process::Command::new("bash")
             .arg("-lc")
             .arg(&script)
@@ -353,6 +452,84 @@ async fn blocking_run(cwd: String, command: String, log_path: String) -> Result<
     match aio::rt().spawn_blocking(task).await {
         Ok(r) => r,
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Stop the process group started for a project, only if its PID still runs in that project's folder.
+#[cfg(not(target_arch = "wasm32"))]
+async fn blocking_stop(cwd: String, pid: i32) -> Result<String, String> {
+    fn group_alive(pid: i32) -> bool {
+        std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!("kill -0 -- -{pid} 2>/dev/null"))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    fn signal_group(pid: i32, sig: &str) {
+        let _ = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!("kill -{sig} -- -{pid} 2>/dev/null || kill -{sig} -- {pid} 2>/dev/null"))
+            .status();
+    }
+    fn owns_cwd(cwd: &str, pid: i32) -> bool {
+        match (std::fs::canonicalize(cwd), std::fs::read_link(format!("/proc/{pid}/cwd"))) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+    let task = move || {
+        if pid <= 0 || !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            return Ok(format!("not running · pid {pid} already exited"));
+        }
+        if !owns_cwd(&cwd, pid) {
+            return Err(format!("Refusing to stop pid {pid}: its working directory no longer matches this project"));
+        }
+        // Only signal a process group we created (setsid makes its PGID equal to its PID).
+        let pgid: i32 = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| s.rsplit_once(") ").map(|(_, rest)| rest.to_string()))
+            .and_then(|rest| rest.split_whitespace().nth(2).and_then(|p| p.parse().ok()))
+            .unwrap_or(0);
+        if pgid != pid {
+            return Err(format!("Refusing to stop pid {pid}: it is not running in its own process group"));
+        }
+        signal_group(pid, "TERM");
+        for _ in 0..15 {
+            if !group_alive(pid) {
+                return Ok(format!("stopped · pid {pid}"));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        // Escalate only when the same process still sits in the project folder.
+        if owns_cwd(&cwd, pid) {
+            signal_group(pid, "KILL");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        if group_alive(pid) {
+            Err(format!("pid {pid} did not exit after TERM and KILL"))
+        } else {
+            Ok(format!("stopped · pid {pid}"))
+        }
+    };
+    match aio::rt().spawn_blocking(task).await {
+        Ok(r) => r,
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn blocking_health(port: u16) -> String {
+    let task = move || {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(600)) {
+            Ok(_) => format!("healthy · localhost:{port} accepting connections"),
+            Err(_) => format!("unreachable · nothing listening on localhost:{port} yet"),
+        }
+    };
+    match aio::rt().spawn_blocking(task).await {
+        Ok(r) => r,
+        Err(e) => format!("unreachable · {e}"),
     }
 }
 
@@ -390,6 +567,16 @@ async fn blocking_write(_root: String, _changes: Vec<(String, String)>) -> Resul
 #[cfg(target_arch = "wasm32")]
 async fn blocking_run(_cwd: String, _command: String, _log_path: String) -> Result<String, String> {
     Err("Running projects is available in the desktop app".into())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn blocking_stop(_cwd: String, _pid: i32) -> Result<String, String> {
+    Err("Stopping projects is available in the desktop app".into())
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn blocking_health(_port: u16) -> String {
+    "unreachable · health checks are available in the desktop app".into()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -431,6 +618,7 @@ impl Javis {
     /// Fresh mount over restored state: drop transient scan/run status and show a ready notice.
     pub fn resume(&mut self) {
         self.busy = false;
+        self.run_project = String::new();
         self.run_status = String::new();
         self.run_log = String::new();
         self.notice = match self.projects.iter().find(|p| p.id == self.active) {
@@ -487,8 +675,7 @@ impl Javis {
             self.active = id;
             self.selection = Selection::default();
             self.search = String::new();
-            self.run_status = String::new();
-            self.run_log = String::new();
+            // Keep the active run session owned by its project: switching tabs must not lose Stop/log control.
             let name = self.project(&self.active).map(|p| p.name.clone()).unwrap_or_default();
             self.notice = format!("Opened {name}");
         }
@@ -566,7 +753,16 @@ impl Javis {
     pub fn remove_project(&mut self, project_id: String) -> aio::Result {
         let Some(pos) = self.projects.iter().position(|p| p.id == project_id) else { reject!("project not found") };
         ensure!(self.projects[pos].source == "disk", "Built-in examples stay available — use Restore examples");
+        ensure!(
+            !(self.run_project == project_id && self.has_active_run()),
+            "Stop the running project before removing it"
+        );
         self.projects.remove(pos);
+        if self.run_project == project_id {
+            self.run_project = String::new();
+            self.run_status = String::new();
+            self.run_log = String::new();
+        }
         if self.active == project_id {
             self.active = self.projects.first().map(|p| p.id.clone()).unwrap_or_default();
             self.selection = Selection::default();
@@ -711,7 +907,11 @@ impl Javis {
             if is_disk {
                 for f in &mut proj.files {
                     if f.path == efile {
-                        let replaced = replace_word(&f.content, &old, &new_name);
+                        let mut replaced = replace_word(&f.content, &old, &new_name);
+                        if old_col == snake_case(&old) && new_col != old_col {
+                            let quoted_col = format!("\"{new_col}\"");
+                            replaced = patch_column_attr(&replaced, &new_name, "name", &quoted_col);
+                        }
                         if replaced != f.content {
                             f.content = replaced.clone();
                             changes.push((f.path.clone(), replaced));
@@ -784,12 +984,16 @@ impl Javis {
             let mut changes = Vec::new();
             if is_disk {
                 for f in &mut proj.files {
-                    if f.path == efile {
-                        let replaced = patch_table_name(&f.content, &old_table, &new_table);
-                        if replaced != f.content {
-                            f.content = replaced.clone();
-                            changes.push((f.path.clone(), replaced));
-                        }
+                    let replaced = if f.path == efile {
+                        patch_table_name(&f.content, &old_table, &new_table)
+                    } else if f.path.ends_with(".sql") {
+                        replace_word(&f.content, &old_table, &new_table)
+                    } else {
+                        f.content.clone()
+                    };
+                    if replaced != f.content {
+                        f.content = replaced.clone();
+                        changes.push((f.path.clone(), replaced));
                     }
                 }
             }
@@ -852,10 +1056,11 @@ impl Javis {
             ensure!(old_col != new_column, "Column is already named {old_col}");
             let is_disk = proj.source == "disk";
             let mut changes = Vec::new();
+            let quoted_new = format!("\"{new_column}\"");
             if is_disk {
                 for f in &mut proj.files {
                     if f.path == efile {
-                        let replaced = patch_column_name(&f.content, &old_col, &new_column);
+                        let replaced = patch_column_attr(&f.content, &field_name, "name", &quoted_new);
                         if replaced != f.content {
                             f.content = replaced.clone();
                             changes.push((f.path.clone(), replaced));
@@ -1153,13 +1358,14 @@ impl Javis {
             "Built-in examples are embedded snapshots — scan a local project folder to run it"
         );
         ensure!(
-            self.run_status.is_empty() || !self.run_status.starts_with("running"),
-            "A command is already running for this session — read the log or wait"
+            !self.has_active_run(),
+            "A command is already running for this session — stop it, read the log or wait"
         );
         let cwd = project.path.clone();
         let command = project.run_command.clone();
         let log_path =
             std::env::temp_dir().join(format!("javis-run-{}.log", project.id)).to_string_lossy().into_owned();
+        self.run_project = project_id.clone();
         self.run_status = format!("starting · {command}");
         self.run_log = String::new();
         self.notice = format!("Launching: {command}");
@@ -1177,14 +1383,86 @@ impl Javis {
         Ok(())
     }
 
-    pub fn run_started(&mut self, _project_id: String, status: String) {
+    pub fn run_started(&mut self, project_id: String, status: String) {
+        self.run_project = project_id;
         self.run_status = status.clone();
         self.notice = format!("Run: {status}");
+    }
+
+    /// Stop the process group launched for a local project (SIGTERM, then SIGKILL after a grace period).
+    pub fn stop_project(&mut self, cx: &Cx, project_id: String) -> aio::Result {
+        let Some(project) = self.project(&project_id) else { reject!("project not found") };
+        ensure!(project.source == "disk", "Built-in examples are not running");
+        ensure!(
+            self.run_project == project_id,
+            "The active run belongs to another project — open that project to stop it"
+        );
+        ensure!(!self.run_status.starts_with("starting"), "Command is still starting — wait a moment");
+        let Some(pid) = parse_run_pid(&self.run_status) else {
+            reject!("No running process is recorded for this project")
+        };
+        let cwd = project.path.clone();
+        self.run_status = format!("stopping · pid {pid}");
+        self.notice = format!("Stopping pid {pid}…");
+        let p = project_id.clone();
+        cx.run(
+            Effect::new("stop_project", move |h: Handle<Javis>| async move {
+                match blocking_stop(cwd, pid).await {
+                    Ok(status) => _ = h.run_stopped(p, status),
+                    Err(e) => _ = h.run_stopped(p, format!("failed · {e}")),
+                }
+            })
+            .timeout(Duration::from_secs(20)),
+        );
+        Ok(())
+    }
+
+    pub fn run_stopped(&mut self, project_id: String, status: String) {
+        self.run_project = project_id;
+        self.run_status = status.clone();
+        self.notice = format!("Run: {status}");
+    }
+
+    /// Check whether the project's configured server port accepts local TCP connections.
+    pub fn check_health(&mut self, cx: &Cx, project_id: String) -> aio::Result {
+        let Some(project) = self.project(&project_id) else { reject!("project not found") };
+        ensure!(
+            project.source == "disk",
+            "Built-in examples are embedded snapshots — scan a local folder to check health"
+        );
+        let port_text = project.server_port.trim().to_string();
+        let Ok(port) = port_text.parse::<u16>() else {
+            reject!("No server port configured — set server.port in configuration")
+        };
+        ensure!(port > 0, "No server port configured — set server.port in configuration");
+        self.notice = format!("Checking health on localhost:{port}…");
+        let p = project_id.clone();
+        cx.run(
+            Effect::new("check_health", move |h: Handle<Javis>| async move {
+                let result = blocking_health(port).await;
+                _ = h.health_checked(p, result);
+            })
+            .timeout(Duration::from_secs(10)),
+        );
+        Ok(())
+    }
+
+    pub fn health_checked(&mut self, project_id: String, result: String) {
+        self.notice = format!("Health: {result}");
+        if self.run_project == project_id
+            && let Some(pid) = parse_run_pid(&self.run_status)
+        {
+            self.run_status = format!("running · pid {pid} · {result}");
+        }
     }
 
     pub fn read_run_log(&mut self, cx: &Cx, project_id: String) -> aio::Result {
         let Some(project) = self.project(&project_id) else { reject!("project not found") };
         ensure!(project.source == "disk", "Only local projects have a run log");
+        ensure!(
+            !self.has_active_run() || self.run_project == project_id,
+            "Another project is running — open it to read its log"
+        );
         let log_path =
             std::env::temp_dir().join(format!("javis-run-{}.log", project.id)).to_string_lossy().into_owned();
         let pid = project_id.clone();
@@ -1198,12 +1476,14 @@ impl Javis {
         Ok(())
     }
 
-    pub fn run_log_loaded(&mut self, _project_id: String, text: String) {
+    pub fn run_log_loaded(&mut self, project_id: String, text: String) {
+        self.run_project = project_id;
         self.run_log = text;
         self.notice = "Run log refreshed".into();
     }
 
     pub fn clear_run(&mut self) {
+        self.run_project = String::new();
         self.run_status = String::new();
         self.run_log = String::new();
     }
@@ -1222,9 +1502,11 @@ pub fn App() -> View {
         }
     });
     rsx! {
-        style { {aio::use_css!("assets/style.css")} }
-        aio::kit::ToastHost {}
-        ui::Shell {}
+        aio::kit::GlobalKeys {
+            style { {aio::use_css!("assets/style.css")} }
+            aio::kit::ToastHost {}
+            ui::Shell {}
+        }
     }
 }
 
@@ -1269,11 +1551,35 @@ mod tests {
         assert!(h.state().notice.starts_with("Opened"));
         h.run_started(pid, "running · demo".into()).unwrap();
         assert!(!h.state().run_status.is_empty());
+        assert!(!h.state().run_project.is_empty());
         h.resume().unwrap();
         assert!(!h.state().busy);
+        assert!(h.state().run_project.is_empty());
         assert!(h.state().run_status.is_empty());
         assert!(h.state().run_log.is_empty());
         assert_eq!(h.state().notice, "Reopened Core Banking Ledger — 7 projects ready");
+    }
+
+    #[test]
+    fn switching_projects_keeps_run_owner() {
+        let (_t, h) = seeded();
+        let st = h.state();
+        let first = st.projects[0].id.clone();
+        let second = st.projects[1].id.clone();
+        assert_eq!(first, st.active);
+        h.run_started(first.clone(), "running · pid 4242 · log /tmp/x".into()).unwrap();
+        h.set_active(second.clone()).unwrap();
+        assert_eq!(h.state().run_project, first);
+        assert!(h.state().run_status.starts_with("running · pid 4242"));
+        assert!(h.stop_project(second.clone()).is_err(), "another project cannot stop this run");
+        h.set_active(first.clone()).unwrap();
+        assert_eq!(h.state().run_project, first);
+        h.run_stopped(first.clone(), "stopped · pid 4242".into()).unwrap();
+        assert_eq!(h.state().run_project, first);
+        assert!(h.state().run_status.starts_with("stopped"));
+        h.clear_run().unwrap();
+        assert!(h.state().run_project.is_empty());
+        assert!(h.state().run_status.is_empty());
     }
 
     #[test]
@@ -1395,9 +1701,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let root = dir.join("mini-shop");
         std::fs::create_dir_all(root.join("src/main/java/demo")).unwrap();
-        std::fs::create_dir_all(root.join("src/main/resources")).unwrap();
+        std::fs::create_dir_all(root.join("src/main/resources/db")).unwrap();
         std::fs::write(root.join("pom.xml"), r#"<project><artifactId>mini-shop</artifactId><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-data-jpa</artifactId></dependency></dependencies></project>"#).unwrap();
         std::fs::write(root.join("src/main/java/demo/Item.java"), "package demo;\nimport jakarta.persistence.*;\n@Entity\n@Table(name = \"item\")\npublic class Item {\n    @Id @GeneratedValue private Long id;\n    @Column(name = \"item_name\", nullable = false) private String itemName;\n}\n").unwrap();
+        std::fs::write(
+            root.join("src/main/resources/db/schema.sql"),
+            "CREATE TABLE item (id BIGINT PRIMARY KEY, item_name VARCHAR(120));\n",
+        )
+        .unwrap();
         std::fs::write(root.join("src/main/java/demo/ItemController.java"), "package demo;\nimport org.springframework.web.bind.annotation.*;\n@RestController\n@RequestMapping(\"/api/items\")\npublic class ItemController {\n    @GetMapping\n    public String list() { return \"ok\"; }\n}\n").unwrap();
         std::fs::write(
             root.join("src/main/resources/application.properties"),
@@ -1432,6 +1743,7 @@ mod tests {
         t.settle();
         let java = std::fs::read_to_string(root.join("src/main/java/demo/Item.java")).unwrap();
         assert!(java.contains("displayName"));
+        assert!(java.contains("@Column(name = \"display_name\""), "java: {java}");
         h.set_field_prop(
             p.id.clone(),
             "entity:CatalogItem".into(),
@@ -1441,6 +1753,16 @@ mod tests {
         )
         .unwrap();
         t.settle();
+        h.set_table_name(p.id.clone(), "entity:CatalogItem".into(), "catalog_item".into()).unwrap();
+        t.settle();
+        h.set_column_name(p.id.clone(), "entity:CatalogItem".into(), "displayName".into(), "display_code".into())
+            .unwrap();
+        t.settle();
+        let java = std::fs::read_to_string(root.join("src/main/java/demo/Item.java")).unwrap();
+        assert!(java.contains("@Table(name = \"catalog_item\")"), "java: {java}");
+        assert!(java.contains("display_code"), "java: {java}");
+        let sql = std::fs::read_to_string(root.join("src/main/resources/db/schema.sql")).unwrap();
+        assert!(sql.contains("CREATE TABLE catalog_item"), "sql: {sql}");
         let cfg = p.configs.iter().find(|c| c.key == "server.port").unwrap().clone();
         h.update_config(p.id.clone(), cfg.id.clone(), "9091".into()).unwrap();
         t.settle();
@@ -1461,10 +1783,24 @@ mod tests {
         t.settle();
         let st1 = h.state();
         let refreshed = st1.projects.iter().find(|x| x.id == p.id).unwrap();
-        assert!(refreshed.entities.iter().any(|e| e.name == "CatalogItem"));
+        let refreshed_entity =
+            refreshed.entities.iter().find(|e| e.name == "CatalogItem").expect("entity after refresh");
+        assert_eq!(refreshed_entity.table, "catalog_item");
+        assert!(
+            refreshed_entity.fields.iter().any(|f| f.name == "displayName" && f.column == "display_code"),
+            "fields after refresh: {:?}",
+            refreshed_entity.fields
+        );
         // run rejected for builtin
         let builtin = h.state().projects.iter().find(|x| x.source == "builtin").unwrap().id.clone();
-        assert!(h.run_project(builtin).is_err());
+        assert!(h.run_project(builtin.clone()).is_err());
+        assert!(h.stop_project(builtin.clone()).is_err());
+        assert!(h.check_health(builtin).is_err());
+        // health check effect reports the local port state; nothing is running yet so stop is refused
+        assert!(h.stop_project(p.id.clone()).is_err());
+        h.check_health(p.id.clone()).unwrap();
+        t.settle();
+        assert!(h.state().notice.starts_with("Health:"), "notice {}", h.state().notice);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1556,6 +1892,14 @@ mod tests {
         ui.until_contains("doc-area", "class Account");
         ui.click("nav-issues");
         ui.until_contains("doc-area", "Insights & code health");
+        ui.click("issue-0");
+        ui.until_contains("inspector", "Inspect target");
+        let state = HANDLE.read_untracked().state();
+        assert_eq!(state.selection.kind, "issue");
+        ui.click("jump-issue");
+        ui.settle();
+        let state = HANDLE.read_untracked().state();
+        assert_ne!(state.selection.kind, "issue", "Inspect jumps to the finding's target");
         ui.click("nav-overview");
         ui.until_contains("doc-area", "Architecture at a glance");
     }
@@ -1575,20 +1919,101 @@ mod tests {
         ui.until_contains("notice", "Opened Core Banking Ledger");
         ui.click("nav-overview");
         ui.until_contains("doc-area", "Core Banking Ledger");
+        ui.press("window", "mod+k");
+        ui.settle();
+        assert_eq!(ui.focused().as_deref(), Some("global-search"), "mod+k focuses the search box");
         ui.set_value("global-search", "Kafka");
         ui.until_contains("topbar", "match");
         let state = HANDLE.read_untracked().state();
         assert_eq!(state.search, "Kafka");
+        ui.press("global-search", "Escape");
+        ui.settle();
+        let state = HANDLE.read_untracked().state();
+        assert!(state.search.is_empty(), "Escape clears the search query");
+        assert!(ui.absent("match-pill"));
+        ui.set_value("global-search", "Kafka");
+        ui.until_contains("topbar", "match");
         ui.click("clear-search");
         let state = HANDLE.read_untracked().state();
         assert!(state.search.is_empty());
         assert!(ui.absent("match-pill"));
-        // open modal and cancel
+        // open modal: the path field takes focus, Enter submits, cancel clears the draft
         ui.click("open-project");
         assert!(ui.present("project-path-input"));
         assert!(ui.present("scan-folder"));
+        ui.settle();
+        assert_eq!(ui.focused().as_deref(), Some("project-path-input"), "modal focuses the path field");
+        ui.press("project-path-input", "Enter");
+        ui.settle();
+        assert!(ui.present("project-path-input"), "empty path keeps the modal open");
+        ui.set_value("project-path-input", "/tmp/not-a-project");
         ui.click("cancel-open");
         assert!(ui.absent("scan-folder"));
+        ui.click("open-project");
+        assert_eq!(ui.value("project-path-input"), "", "closing resets the draft path");
+        ui.click("cancel-open");
+    }
+
+    #[test]
+    fn ui_disk_run_controls_follow_run_status() {
+        let dir = std::env::temp_dir().join(format!("javis-ui-run-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("mini-shop");
+        std::fs::create_dir_all(root.join("src/main/java/demo")).unwrap();
+        std::fs::write(
+            root.join("pom.xml"),
+            r#"<project><artifactId>mini-shop</artifactId><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main/java/demo/ItemController.java"),
+            "package demo;\nimport org.springframework.web.bind.annotation.*;\n@RestController\n@RequestMapping(\"/api/items\")\npublic class ItemController {\n    @GetMapping\n    public String list() { return \"ok\"; }\n}\n",
+        )
+        .unwrap();
+
+        let mut ui = TestUi::new(App);
+        ui.until_contains("projects-panel", "Core Banking Ledger");
+        let path = root.to_string_lossy().into_owned();
+        ui.run(move || {
+            let _ = act!(scan_path(path));
+        });
+        ui.until_contains("doc-area", "mini-shop");
+        assert!(!ui.disabled("run-project"));
+        assert!(ui.disabled("stop-project"), "Stop must stay disabled until a run is recorded");
+
+        let active_id = HANDLE.read_untracked().state().active.clone();
+        let run_id = active_id.clone();
+        ui.run(move || {
+            let _ = act!(run_started(run_id, "running · pid 4242 · log /tmp/x".into()));
+        });
+        assert!(ui.disabled("run-project"), "Run must lock while a command is running");
+        assert!(!ui.disabled("stop-project"), "Stop must unlock when a run is running");
+
+        let stop_id = active_id.clone();
+        ui.run(move || {
+            let _ = act!(run_stopped(stop_id, "stopped · pid 4242".into()));
+        });
+        assert!(!ui.disabled("run-project"), "Run must unlock after stop");
+        assert!(ui.disabled("stop-project"), "Stop must lock after stop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_run_pid_and_health_status_update() {
+        assert_eq!(parse_run_pid("running · pid 4242 · log /tmp/x"), Some(4242));
+        assert_eq!(parse_run_pid("running · pid 17 · healthy on :8080"), Some(17));
+        assert_eq!(parse_run_pid("stopped · pid 4242"), None);
+        assert_eq!(parse_run_pid(""), None);
+        let (_t, h) = seeded();
+        let pid = h.state().active.clone();
+        h.run_started(pid.clone(), "running · pid 4242 · log /tmp/x".into()).unwrap();
+        h.health_checked(pid.clone(), "unreachable · nothing listening on localhost:8089 yet".into()).unwrap();
+        assert!(h.state().run_status.starts_with("running · pid 4242 · unreachable"));
+        assert!(h.state().notice.starts_with("Health:"));
+        // A health result for another project must not rewrite this run's status.
+        let other = h.state().projects[1].id.clone();
+        h.health_checked(other, "healthy · localhost:9000 accepting connections".into()).unwrap();
+        assert!(h.state().run_status.starts_with("running · pid 4242 · unreachable"));
     }
 
     #[test]

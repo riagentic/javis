@@ -4,7 +4,7 @@ use crate::VIEWS;
 use crate::model::Project;
 use crate::prelude::*;
 use crate::ui::util::*;
-use aio::kit::{Modal, Tone, toast};
+use aio::kit::{Chord, Modal, Tone, toast, use_global_key};
 
 mod inspector;
 mod util;
@@ -39,13 +39,24 @@ pub fn Shell() -> View {
 
 // ------------------------------------------------------------------ header
 
+pub fn mod_key() -> &'static str {
+    if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl K" }
+}
+
 #[component]
 fn Header(open_dialog: Signal<bool>) -> View {
     let projects = part(|s| &s.projects);
     let active = part(|s| &s.active);
     let search = part(|s| &s.search);
     let busy = part(|s| &s.busy);
+    let search_ref = signal(|| None::<std::rc::Rc<MountedData>>);
     let current = memo(move || projects.with(|ps| ps.iter().find(|p| p.id == active.get()).cloned()));
+    use_global_key(Chord::parse("mod+k").unwrap().in_fields(), move |_| {
+        let el = search_ref.read_untracked().clone();
+        if let Some(el) = el {
+            spawn(async move { _ = el.set_focus(true).await });
+        }
+    });
     let match_count = memo(move || {
         let q = search.get();
         if q.trim().is_empty() {
@@ -89,12 +100,22 @@ fn Header(open_dialog: Signal<bool>) -> View {
                 input {
                     class: "global-search", "data-t": "global-search", r#type: "search", "aria-label": "Search entities, fields, beans, endpoints and configuration",
                     placeholder: "Search entities, fields, beans, endpoints, config…",
+                    title: format!("Search ({})", mod_key()),
                     value: "{search}",
+                    onmounted: move |e| *search_ref.write() = Some(e.data()),
                     oninput: move |e| act!(set_search(e.value())),
+                    onkeydown: move |e| {
+                        if e.key() == Key::Escape {
+                            act!(set_search(String::new()));
+                            e.prevent_default();
+                        }
+                    },
                 }
                 if !search.get().trim().is_empty() {
                     span { class: "match-pill", "{match_count} match" }
                     button { class: "search-clear", "data-t": "clear-search", "aria-label": "Clear search", onclick: move |_| act!(set_search(String::new())), "×" }
+                } else {
+                    kbd { class: "search-kbd", "{mod_key()}" }
                 }
             }
             div { class: "topbar-actions",
@@ -280,6 +301,22 @@ fn StatusBar() -> View {
 #[component]
 fn OpenProjectModal(open_dialog: Signal<bool>) -> View {
     let path = signal(String::new);
+    let close = move || {
+        open_dialog.set(false);
+        path.set(String::new());
+    };
+    let submit = move || {
+        let p = path.get().trim().to_string();
+        if p.is_empty() {
+            toast("Enter a folder path first", Tone::Error);
+            return;
+        }
+        if act!(scan_path(p.clone())).is_some() {
+            open_dialog.set(false);
+            path.set(String::new());
+            toast(format!("Scanning {p}…"), Tone::Info);
+        }
+    };
     let supported = [
         "Spring Boot",
         "Jakarta EE",
@@ -296,20 +333,10 @@ fn OpenProjectModal(open_dialog: Signal<bool>) -> View {
         Modal {
             open: open_dialog.get(),
             title: "Open a Java project folder",
-            onclose: move |_| open_dialog.set(false),
+            onclose: move |_| close(),
             footer: rsx! {
-                button { class: "btn", "data-t": "cancel-open", onclick: move |_| open_dialog.set(false), "Cancel" }
-                button { class: "btn primary", "data-t": "scan-folder", disabled: path.get().trim().is_empty(), onclick: move |_| {
-                    let p = path.get().trim().to_string();
-                    if p.is_empty() {
-                        toast("Enter a folder path first", Tone::Error);
-                        return;
-                    }
-                    if act!(scan_path(p.clone())).is_some() {
-                        open_dialog.set(false);
-                        toast(format!("Scanning {p}…"), Tone::Info);
-                    }
-                }, "Scan project" }
+                button { class: "btn", "data-t": "cancel-open", onclick: move |_| close(), "Cancel" }
+                button { class: "btn primary", "data-t": "scan-folder", disabled: path.get().trim().is_empty(), onclick: move |_| submit(), "Scan project" }
             },
             div { class: "open-modal",
                 p { class: "modal-desc", "Point Javis at any local Java, Jakarta EE / Java EE or Spring Boot project. It reads build files, Java sources, JPA annotations, SQL schemas, configs and messaging bindings — entirely offline." }
@@ -318,7 +345,17 @@ fn OpenProjectModal(open_dialog: Signal<bool>) -> View {
                     class: "edit-input large", "data-t": "project-path-input", "aria-label": "Project folder path",
                     placeholder: "/home/you/projects/my-bank-app  or  ~/work/orders",
                     value: "{path}",
+                    onmounted: move |e| {
+                        let el = e.data();
+                        spawn(async move { _ = el.set_focus(true).await });
+                    },
                     oninput: move |e| path.set(e.value()),
+                    onkeydown: move |e| {
+                        if e.key() == Key::Enter {
+                            e.prevent_default();
+                            submit();
+                        }
+                    },
                 }
                 div { class: "modal-tags",
                     for s in supported { span { key: "{s}", class: "tag soft", "{s}" } }
