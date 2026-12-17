@@ -63,7 +63,7 @@ pub fn Inspector(project: Option<Project>) -> View {
                         "" => rsx! { ProjectSummary { key: format!("summary-{}", p.id), project: p.clone() } },
                         "entity" => {
                             match p.entities.iter().find(|e| e.id == s.id).cloned() {
-                                Some(e) => rsx! { EntityInspector { key: "{e.id}", project_id: p.id.clone(), entity: e.clone() } },
+                                Some(e) => rsx! { EntityInspector { key: "{e.id}", project_id: p.id.clone(), entity: e.clone(), relations: p.relations.clone(), entities: p.entities.clone() } },
                                 None => rsx! { MissingInspector { key: "missing-entity", what: "entity" } },
                             }
                         }
@@ -215,17 +215,20 @@ impl IfEmpty2 for String {
 // ------------------------------------------------------------------ entity & field
 
 #[component]
-fn SourceLink(path: String) -> View {
+fn SourceLink(path: String, #[props(default)] line: u32) -> View {
+    let p = path.clone();
+    let title = if line > 0 { format!("Open source at line {line}") } else { "Open source".to_string() };
     rsx! {
-        button { class: "source-link", onclick: move |_| act!(open_source(path.clone())),
+        button { class: "source-link", "data-t": "source-link", title: "{title}", onclick: move |_| act!(open_source_at(p.clone(), line)),
             span { class: "file-icon", "❮❯" }
             span { "{path}" }
+            if line > 0 { span { class: "source-link-line", "L{line}" } }
         }
     }
 }
 
 #[component]
-fn EntityInspector(project_id: String, entity: Entity) -> View {
+fn EntityInspector(project_id: String, entity: Entity, relations: Vec<Relation>, entities: Vec<Entity>) -> View {
     let name = signal(|| entity.name.clone());
     let table = signal(|| entity.table.clone());
     let e = entity;
@@ -235,6 +238,25 @@ fn EntityInspector(project_id: String, entity: Entity) -> View {
     let pid2 = project_id.clone();
     let name1 = name;
     let table1 = table;
+    let outgoing: Vec<(Relation, bool)> = relations
+        .iter()
+        .filter(|r| r.from == e.name)
+        .cloned()
+        .map(|r| {
+            let exists = entities.iter().any(|x| x.name == r.to);
+            (r, exists)
+        })
+        .collect();
+    let incoming: Vec<(Relation, bool)> = relations
+        .iter()
+        .filter(|r| r.to == e.name)
+        .cloned()
+        .map(|r| {
+            let exists = entities.iter().any(|x| x.name == r.from);
+            (r, exists)
+        })
+        .collect();
+    let relation_total = outgoing.len() + incoming.len();
     rsx! {
         InspectorFrame { title: e.name.clone(), subtitle: format!("@Entity · {}", e.table), badge: "ENTITY", badge_class: "b-blue",
             div { class: "inspector-section",
@@ -242,7 +264,7 @@ fn EntityInspector(project_id: String, entity: Entity) -> View {
                     span { class: "soft-badge", "{e.package}" }
                     for a in e.annotations.clone() { span { key: "{a}", class: "ann-chip", "{a}" } }
                 }
-                SourceLink { path: e.file.clone() }
+                SourceLink { path: e.file.clone(), line: e.line }
             }
             div { class: "inspector-section",
                 h4 { "Rename & map" }
@@ -266,6 +288,19 @@ fn EntityInspector(project_id: String, entity: Entity) -> View {
                 }
                 p { class: "field-hint", "Renaming the class updates Java references across the project. Table rename patches @Table / SQL for local projects." }
             }
+            if relation_total > 0 {
+                div { class: "inspector-section",
+                    div { class: "section-title-row", h4 { "Relations" }, span { class: "count-badge", "{relation_total}" } }
+                    div { class: "relation-list",
+                        for (r, exists) in outgoing.clone() {
+                            RelationRow { key: "out-{r.id}", relation: r, outgoing: true, current_name: e.name.clone(), target_exists: exists }
+                        }
+                        for (r, exists) in incoming.clone() {
+                            RelationRow { key: "in-{r.id}-{r.field}", relation: r, outgoing: false, current_name: e.name.clone(), target_exists: exists }
+                        }
+                    }
+                }
+            }
             div { class: "inspector-section",
                 div { class: "section-title-row", h4 { "Fields" }, span { class: "count-badge", "{e.fields.len()}" } }
                 div { class: "field-list",
@@ -274,6 +309,55 @@ fn EntityInspector(project_id: String, entity: Entity) -> View {
                     }
                 }
             }
+        }
+    }
+}
+
+#[component]
+fn RelationRow(relation: Relation, outgoing: bool, current_name: String, target_exists: bool) -> View {
+    let r = relation;
+    let target = if outgoing { r.to.clone() } else { r.from.clone() };
+    let target_id = format!("entity:{target}");
+    let target_label = target.clone();
+    let label = if outgoing {
+        format!("{} → {}", r.field, r.to)
+    } else {
+        format!("{}.{} → {}", r.from, r.field, current_name)
+    };
+    let mut bits: Vec<String> = vec![r.kind.clone()];
+    if !r.mapped_by.is_empty() {
+        bits.push(format!("mappedBy {}", r.mapped_by));
+    }
+    if !r.join_column.is_empty() {
+        bits.push(format!("@JoinColumn {}", r.join_column));
+    }
+    if !r.fetch.is_empty() {
+        bits.push(format!("fetch {}", r.fetch));
+    }
+    if !r.owning {
+        bits.push("inverse".into());
+    }
+    let sub = bits.join(" · ");
+    let title = if target_exists {
+        format!("Open entity {target_label}")
+    } else {
+        format!("Target entity {target_label} is not in this project")
+    };
+    rsx! {
+        button {
+            class: "relation-row",
+            "data-t": format!("relation-{}-{}", r.from, r.field),
+            title: "{title}",
+            disabled: !target_exists,
+            onclick: move |_| {
+                act!(select("entity".into(), target_id.clone()));
+            },
+            span { class: "relation-kind", "{r.kind}" }
+            div { class: "relation-text",
+                span { class: "relation-label", "{label}" }
+                span { class: "relation-sub", "{sub}" }
+            }
+            span { class: "chevron", "›" }
         }
     }
 }
@@ -349,6 +433,7 @@ fn FieldInspector(project_id: String, entity_id: String, entity_name: String, fi
                     PropRow { label: "Column", value: f.column.clone() }
                     PropRow { label: "Primary key", value: if f.is_id { "Yes" } else { "No" }.to_string() }
                     PropRow { label: "Length", value: if f.length.is_empty() { "—".to_string() } else { f.length.clone() } }
+                    PropRow { label: "Line", value: if f.line == 0 { "—".to_string() } else { format!("{}", f.line) } }
                 }
                 div { class: "toggle-row",
                     button { class: if nullable_now { "toggle-chip on" } else { "toggle-chip" }, "data-t": "toggle-nullable", onclick: { let p = pid3.clone(); let e = entity_id.clone(); let fnm = f.name.clone(); move |_| { act!(set_field_prop(p.clone(), e.clone(), fnm.clone(), "nullable".to_string(), if nullable_now { "false".to_string() } else { "true".to_string() })); } },
@@ -367,7 +452,7 @@ fn FieldInspector(project_id: String, entity_id: String, entity_name: String, fi
                 div { class: "badge-row",
                     for a in f.annotations.clone() { span { key: "{a}", class: "ann-chip", "{a}" } }
                 }
-                SourceLink { path: file.clone() }
+                SourceLink { path: file.clone(), line: f.line }
             }
         }
     }
@@ -405,7 +490,7 @@ fn BeanInspector(project_id: String, bean: Bean, beans: Vec<Bean>) -> View {
                 if !b.entity.is_empty() {
                     div { class: "repo-target", span { class: "prop-label", "Manages entity" } span { class: "entity-pill", "{b.entity}" } }
                 }
-                SourceLink { path: b.file.clone() }
+                SourceLink { path: b.file.clone(), line: b.line }
             }
             div { class: "inspector-section",
                 h4 { "Rename class" }
@@ -467,7 +552,7 @@ fn EndpointInspector(project_id: String, endpoint: Endpoint, beans: Vec<Bean>) -
                     span { class: "soft-badge", "returns {e.returns}" }
                 }
                 p { class: "inspector-desc", "{e.description}" }
-                SourceLink { path: e.file.clone() }
+                SourceLink { path: e.file.clone(), line: e.line }
             }
             div { class: "inspector-section",
                 h4 { "Rename route" }
@@ -534,7 +619,7 @@ fn TableInspector(table: Table, entities: Vec<Entity>) -> View {
                 if let Some(e) = entity.clone() {
                     div { class: "action-row",
                         button { class: "btn small primary", onclick: { let eid = e.id.clone(); move |_| act!(focus("entities".to_string(), "entity".to_string(), eid.clone())) }, "Open entity" }
-                        button { class: "btn small", onclick: { let path = e.file.clone(); move |_| act!(open_source(path.clone())) }, "View source" }
+                        button { class: "btn small", onclick: { let path = e.file.clone(); let line = e.line; move |_| act!(open_source_at(path.clone(), line)) }, "View source" }
                     }
                 }
             }
@@ -679,7 +764,7 @@ fn StepInspector(flow: Flow, step: FlowStep) -> View {
                 }
                 if has_file {
                     div { class: "action-row",
-                        button { class: "btn small primary", onclick: move |_| act!(open_source(path.clone())), "Open in source explorer" }
+                        button { class: "btn small primary", "data-t": "step-open-source", onclick: move |_| act!(open_source_at(path.clone(), st.line)), if st.line > 0 { "Open source · line {st.line}" } else { "Open in source explorer" } }
                     }
                 }
             }
@@ -709,10 +794,11 @@ fn MessageInspector(message: Message) -> View {
                     PropRow { label: "Direction", value: m.direction.clone() }
                     PropRow { label: "Handler", value: format!("{}.{}()", m.bean, m.handler) }
                     PropRow { label: "File", value: m.file.clone() }
+                    PropRow { label: "Line", value: if m.line == 0 { "—".to_string() } else { format!("{}", m.line) } }
                 }
                 div { class: "action-row",
                     button { class: "btn small primary", onclick: move |_| act!(select("bean".to_string(), bean_id.clone())), "Inspect handler bean" }
-                    button { class: "btn small", onclick: { let p = m.file.clone(); move |_| act!(open_source(p.clone())) }, "View source" }
+                    button { class: "btn small", onclick: { let p = m.file.clone(); let line = m.line; move |_| act!(open_source_at(p.clone(), line)) }, "View source" }
                 }
             }
         }

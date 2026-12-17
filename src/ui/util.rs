@@ -103,63 +103,437 @@ pub fn view_count(project: Option<&Project>, view: &str) -> String {
     }
 }
 
-pub fn match_count(p: &Project, query: &str) -> usize {
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchHit {
+    pub kind: String,
+    pub icon: String,
+    pub label: String,
+    pub sub: String,
+    pub view: &'static str,
+    pub target_kind: &'static str,
+    pub target_id: String,
+    pub line: u32,
+}
+
+/// Every matching item across the analyzed project, best matches first: powers the global
+/// search palette and its count so search works from any aspect view (including Overview).
+pub fn search_hits(p: &Project, query: &str) -> Vec<SearchHit> {
     let q = query.trim();
     if q.is_empty() {
-        return 0;
+        return Vec::new();
     }
-    let mut n = 0usize;
+    let mut out: Vec<SearchHit> = Vec::new();
+    let mut add = |kind: &str,
+                   icon: &str,
+                   label: String,
+                   sub: String,
+                   view: &'static str,
+                   target_kind: &'static str,
+                   target_id: String,
+                   line: u32| {
+        out.push(SearchHit {
+            kind: kind.to_string(),
+            icon: icon.to_string(),
+            label,
+            sub,
+            view,
+            target_kind,
+            target_id,
+            line,
+        });
+    };
     for e in &p.entities {
         if matches(q, &[&e.name, &e.table]) {
-            n += 1;
+            add(
+                "Entity",
+                "▣",
+                e.name.clone(),
+                format!("table {} · {} fields", e.table, e.fields.len()),
+                "entities",
+                "entity",
+                e.id.clone(),
+                e.line,
+            );
         }
         for f in &e.fields {
             if matches(q, &[&f.name, &f.column, &f.ty]) {
-                n += 1;
+                add(
+                    "Field",
+                    "·",
+                    format!("{}.{}", e.name, f.name),
+                    format!("{} · column {}", f.ty, f.column),
+                    "entities",
+                    "field",
+                    format!("{}#{}", e.id, f.name),
+                    f.line,
+                );
             }
         }
     }
     for b in &p.beans {
-        if matches(q, &[&b.name, &b.stereotype]) {
-            n += 1;
+        if matches(q, &[&b.name, &b.stereotype, &b.entity]) || b.methods.iter().any(|m| matches(q, &[&m.name])) {
+            add(
+                "Bean",
+                stereotype_icon(b),
+                b.name.clone(),
+                format!("{} · {}", b.stereotype, bean_layer_label(&b.layer).split(" · ").next().unwrap_or(&b.layer)),
+                "beans",
+                "bean",
+                b.id.clone(),
+                b.line,
+            );
         }
     }
     for ep in &p.endpoints {
-        if matches(q, &[&ep.path, &ep.handler, &ep.controller, &ep.method]) {
-            n += 1;
+        if matches(q, &[&ep.method, &ep.path, &ep.controller, &ep.handler, &ep.description]) {
+            add(
+                "Endpoint",
+                "⇄",
+                format!("{} {}", ep.method, ep.path),
+                format!("{}.{}()", ep.controller, ep.handler),
+                "endpoints",
+                "endpoint",
+                ep.id.clone(),
+                ep.line,
+            );
         }
     }
     for t in &p.tables {
-        if matches(q, &[&t.name, &t.entity]) {
-            n += 1;
+        if matches(q, &[&t.name, &t.entity, &t.source]) {
+            add(
+                "Table",
+                "▤",
+                t.name.clone(),
+                format!("{} · {} columns", t.source, t.columns.len()),
+                "er",
+                "table",
+                t.id.clone(),
+                0,
+            );
         }
         for c in &t.columns {
-            if matches(q, &[&c.name, &c.ty]) {
-                n += 1;
+            if matches(q, &[&c.name, &c.ty, &c.fk]) {
+                let sub = if c.fk.is_empty() {
+                    format!("{} · {}", t.name, c.ty)
+                } else {
+                    format!("{} · FK → {}", c.ty, c.fk)
+                };
+                add(
+                    "Column",
+                    "·",
+                    format!("{}.{}", t.name, c.name),
+                    sub,
+                    "er",
+                    "column",
+                    format!("{}#{}", t.id, c.name),
+                    0,
+                );
             }
         }
     }
     for m in &p.messages {
-        if matches(q, &[&m.channel, &m.kind, &m.handler, &m.bean]) {
-            n += 1;
+        if matches(q, &[&m.channel, &m.kind, &m.handler, &m.bean, &m.detail]) {
+            add(
+                if m.direction == "produce" { "Producer" } else { "Consumer" },
+                "✦",
+                format!("{} · {}", m.kind, m.channel),
+                format!("{} · {}.{}()", m.direction, m.bean, m.handler),
+                "messaging",
+                "message",
+                m.id.clone(),
+                m.line,
+            );
         }
     }
     for f in &p.flows {
-        if matches(q, &[&f.name, &f.trigger]) {
-            n += 1;
+        if matches(q, &[&f.name, &f.trigger, &f.description])
+            || f.steps.iter().any(|s| matches(q, &[&s.label, &s.detail]))
+        {
+            add(
+                if f.trigger_kind == "message" { "Message flow" } else { "Flow" },
+                "≡",
+                f.name.clone(),
+                format!("{} · {} steps", f.trigger, f.steps.len()),
+                "flows",
+                "flow",
+                f.id.clone(),
+                0,
+            );
         }
     }
     for c in &p.configs {
-        if matches(q, &[&c.key, &c.value]) {
-            n += 1;
+        if matches(q, &[&c.key, &c.value, &c.category, &c.file]) {
+            add(
+                "Config",
+                "⚙",
+                c.key.clone(),
+                format!("{} · {}", config_category_label(&c.category), c.value),
+                "config",
+                "config",
+                c.id.clone(),
+                0,
+            );
         }
     }
     for d in &p.dependencies {
-        if matches(q, &[&d.artifact, &d.group]) {
-            n += 1;
+        if matches(q, &[&d.group, &d.artifact, &d.version, &d.category]) {
+            let ver = if d.version.is_empty() { "managed".to_string() } else { d.version.clone() };
+            add(
+                "Dependency",
+                "❖",
+                d.artifact.clone(),
+                format!("{} · {}", d.group, ver),
+                "dependencies",
+                "dependency",
+                format!("dep:{}:{}", d.group, d.artifact),
+                0,
+            );
         }
     }
-    n
+    for f in &p.files {
+        if matches(q, &[&f.path, &f.kind]) {
+            let name = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
+            add("File", "❮❯", name, f.path.clone(), "source", "file", f.path.clone(), 0);
+        }
+    }
+    let ql = q.to_lowercase();
+    let rank = |h: &SearchHit| -> u8 {
+        let l = h.label.to_lowercase();
+        if l == ql {
+            0
+        } else if l.starts_with(&ql) {
+            1
+        } else if h.kind == "Entity" || h.kind == "Bean" || h.kind == "Endpoint" {
+            2
+        } else {
+            3
+        }
+    };
+    out.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase())));
+    out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodeSeg {
+    pub text: String,
+    pub class: &'static str,
+}
+
+fn push_code_seg(lines: &mut [Vec<CodeSeg>], class: &'static str, text: &str) {
+    let Some(line) = lines.last_mut() else { return };
+    if let Some(last) = line.last_mut()
+        && last.class == class
+    {
+        last.text.push_str(text);
+        return;
+    }
+    line.push(CodeSeg { text: text.to_string(), class });
+}
+
+const JAVA_KEYWORDS: &[&str] = &[
+    "abstract",
+    "assert",
+    "boolean",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extends",
+    "final",
+    "finally",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "implements",
+    "import",
+    "instanceof",
+    "int",
+    "interface",
+    "long",
+    "native",
+    "new",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "record",
+    "return",
+    "sealed",
+    "short",
+    "static",
+    "strictfp",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "throws",
+    "transient",
+    "try",
+    "var",
+    "void",
+    "volatile",
+    "while",
+    "yield",
+    "true",
+    "false",
+    "null",
+];
+
+/// Lightweight syntax highlighting for source lines (Java-style keywords, strings/comments,
+/// annotations, numbers), preserving exact text and line boundaries.
+pub fn code_highlight_lines(content: &str) -> Vec<Vec<CodeSeg>> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum St {
+        Normal,
+        LineComment,
+        BlockComment,
+        TextBlock,
+        StringLit,
+        CharLit,
+    }
+    let chars: Vec<char> = content.chars().collect();
+    let mut lines: Vec<Vec<CodeSeg>> = vec![Vec::new()];
+    let mut state = St::Normal;
+    let mut i = 0usize;
+    let at = |idx: usize| -> Option<char> { chars.get(idx).copied() };
+    let ident_start = |c: char| c.is_alphabetic() || c == '_' || c == '$';
+    let ident_cont = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\n' {
+            lines.push(Vec::new());
+            if matches!(state, St::LineComment | St::StringLit | St::CharLit) {
+                state = St::Normal;
+            }
+            i += 1;
+            continue;
+        }
+        match state {
+            St::Normal => {
+                if c == '/' && at(i + 1) == Some('/') {
+                    push_code_seg(&mut lines, "com", "//");
+                    i += 2;
+                    state = St::LineComment;
+                } else if c == '/' && at(i + 1) == Some('*') {
+                    push_code_seg(&mut lines, "com", "/*");
+                    i += 2;
+                    state = St::BlockComment;
+                } else if c == '"' && at(i + 1) == Some('"') && at(i + 2) == Some('"') {
+                    push_code_seg(&mut lines, "str", "\"\"\"");
+                    i += 3;
+                    state = St::TextBlock;
+                } else if c == '"' {
+                    push_code_seg(&mut lines, "str", "\"");
+                    i += 1;
+                    state = St::StringLit;
+                } else if c == '\'' {
+                    push_code_seg(&mut lines, "str", "'");
+                    i += 1;
+                    state = St::CharLit;
+                } else if c == '@' && at(i + 1).is_some_and(ident_start) {
+                    let start = i;
+                    i += 2;
+                    while i < chars.len() && ident_cont(chars[i]) {
+                        i += 1;
+                    }
+                    let text: String = chars[start..i].iter().collect();
+                    push_code_seg(&mut lines, "ann", &text);
+                } else if ident_start(c) {
+                    let start = i;
+                    i += 1;
+                    while i < chars.len() && ident_cont(chars[i]) {
+                        i += 1;
+                    }
+                    let text: String = chars[start..i].iter().collect();
+                    let class = if JAVA_KEYWORDS.contains(&text.as_str()) { "kw" } else { "plain" };
+                    push_code_seg(&mut lines, class, &text);
+                } else if c.is_ascii_digit() {
+                    let start = i;
+                    i += 1;
+                    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '.')) {
+                        i += 1;
+                    }
+                    let text: String = chars[start..i].iter().collect();
+                    push_code_seg(&mut lines, "num", &text);
+                } else {
+                    push_code_seg(&mut lines, "plain", &c.to_string());
+                    i += 1;
+                }
+            }
+            St::LineComment => {
+                push_code_seg(&mut lines, "com", &c.to_string());
+                i += 1;
+            }
+            St::BlockComment => {
+                if c == '*' && at(i + 1) == Some('/') {
+                    push_code_seg(&mut lines, "com", "*/");
+                    i += 2;
+                    state = St::Normal;
+                } else {
+                    push_code_seg(&mut lines, "com", &c.to_string());
+                    i += 1;
+                }
+            }
+            St::TextBlock => {
+                if c == '\\' && i + 1 < chars.len() {
+                    let text: String = chars[i..i + 2].iter().collect();
+                    push_code_seg(&mut lines, "str", &text);
+                    i += 2;
+                } else if c == '"' && at(i + 1) == Some('"') && at(i + 2) == Some('"') {
+                    push_code_seg(&mut lines, "str", "\"\"\"");
+                    i += 3;
+                    state = St::Normal;
+                } else {
+                    push_code_seg(&mut lines, "str", &c.to_string());
+                    i += 1;
+                }
+            }
+            St::StringLit => {
+                if c == '\\' && i + 1 < chars.len() {
+                    let text: String = chars[i..i + 2].iter().collect();
+                    push_code_seg(&mut lines, "str", &text);
+                    i += 2;
+                } else {
+                    push_code_seg(&mut lines, "str", &c.to_string());
+                    i += 1;
+                    if c == '"' {
+                        state = St::Normal;
+                    }
+                }
+            }
+            St::CharLit => {
+                if c == '\\' && i + 1 < chars.len() {
+                    let text: String = chars[i..i + 2].iter().collect();
+                    push_code_seg(&mut lines, "str", &text);
+                    i += 2;
+                } else {
+                    push_code_seg(&mut lines, "str", &c.to_string());
+                    i += 1;
+                    if c == '\'' {
+                        state = St::Normal;
+                    }
+                }
+            }
+        }
+    }
+    if content.ends_with('\n') && lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines
 }
 
 pub const ENTITY_W: f64 = 264.0;
@@ -512,4 +886,28 @@ pub fn topology(project: &Project) -> Topology {
 /// X of a topology column (producers, channels, consumers).
 pub fn topo_col_x(col: usize) -> f64 {
     28.0 + col as f64 * (TOPO_W + 76.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn syntax_highlight_preserves_line_text_and_tokens() {
+        let src = "package a;\n@RestController\n// note\npublic class C {\n  String s = \"hi\"; /* block\n  still */ int n = 42;\n}\n";
+        let lines = code_highlight_lines(src);
+        assert_eq!(lines.len(), src.lines().count());
+        for (i, expected) in src.lines().enumerate() {
+            let got: String = lines[i].iter().map(|seg| seg.text.as_str()).collect();
+            assert_eq!(got, expected, "line {i}");
+        }
+        let segs: Vec<(&str, &str)> = lines.iter().flatten().map(|seg| (seg.class, seg.text.as_str())).collect();
+        assert!(segs.iter().any(|(c, t)| *c == "kw" && *t == "package"), "{segs:?}");
+        assert!(segs.iter().any(|(c, t)| *c == "ann" && *t == "@RestController"), "{segs:?}");
+        assert!(segs.iter().any(|(c, t)| *c == "com" && *t == "// note"), "{segs:?}");
+        assert!(segs.iter().any(|(c, t)| *c == "num" && *t == "42"), "{segs:?}");
+        assert!(segs.iter().any(|(c, t)| *c == "str" && t.contains("hi")), "{segs:?}");
+        assert!(lines[4].iter().any(|seg| seg.class == "com"), "block comment starts: {:?}", lines[4]);
+        assert!(lines[5].iter().any(|seg| seg.class == "com"), "block comment continues: {:?}", lines[5]);
+    }
 }

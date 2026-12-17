@@ -49,20 +49,36 @@ fn Header(open_dialog: Signal<bool>) -> View {
     let active = part(|s| &s.active);
     let search = part(|s| &s.search);
     let busy = part(|s| &s.busy);
+    let nav_back = part(|s| &s.nav_back);
+    let nav_forward = part(|s| &s.nav_forward);
     let search_ref = signal(|| None::<std::rc::Rc<MountedData>>);
+    let hit_cursor = signal(|| 0usize);
     let current = memo(move || projects.with(|ps| ps.iter().find(|p| p.id == active.get()).cloned()));
+    let hits = memo(move || {
+        let q = search.get();
+        if q.trim().is_empty() {
+            return Vec::new();
+        }
+        active.with(|id| {
+            projects.with(|ps| ps.iter().find(|p| p.id == *id).map(|p| search_hits(p, &q)).unwrap_or_default())
+        })
+    });
     use_global_key(Chord::parse("mod+k").unwrap().in_fields(), move |_| {
         let el = search_ref.read_untracked().clone();
         if let Some(el) = el {
             spawn(async move { _ = el.set_focus(true).await });
         }
     });
-    let match_count = memo(move || {
-        let q = search.get();
-        if q.trim().is_empty() {
-            return 0usize;
-        }
-        active.with(|id| projects.with(|ps| ps.iter().find(|p| p.id == *id).map(|p| match_count(p, &q)).unwrap_or(0)))
+    use_global_key(Chord::parse("alt+left").unwrap(), move |_| {
+        let _ = act!(back());
+    });
+    use_global_key(Chord::parse("alt+right").unwrap(), move |_| {
+        let _ = act!(forward());
+    });
+    let hit_count = memo(move || hits.with(|h| h.len()));
+    let hit_label = memo(move || {
+        let n = hit_count.get();
+        if n == 1 { "1 match".to_string() } else { format!("{n} matches") }
     });
     rsx! {
         header { class: "topbar", "data-t": "topbar",
@@ -83,6 +99,20 @@ fn Header(open_dialog: Signal<bool>) -> View {
                     span { class: "brand-sub", "Visual Java Guru" }
                 }
             }
+            div { class: "topbar-nav", "aria-label": "Navigation history",
+                button {
+                    class: "nav-btn", "data-t": "nav-back", title: "Back (Alt ←)", "aria-label": "Navigate back",
+                    disabled: nav_back.with(|v| v.is_empty()),
+                    onclick: move |_| { let _ = act!(back()); },
+                    "‹"
+                }
+                button {
+                    class: "nav-btn", "data-t": "nav-forward", title: "Forward (Alt →)", "aria-label": "Navigate forward",
+                    disabled: nav_forward.with(|v| v.is_empty()),
+                    onclick: move |_| { let _ = act!(forward()); },
+                    "›"
+                }
+            }
             div { class: "topbar-context",
                 {match current.get() {
                     Some(p) => rsx! {
@@ -99,23 +129,100 @@ fn Header(open_dialog: Signal<bool>) -> View {
                 span { class: "search-icon", "⌕" }
                 input {
                     class: "global-search", "data-t": "global-search", r#type: "search", "aria-label": "Search entities, fields, beans, endpoints and configuration",
-                    placeholder: "Search entities, fields, beans, endpoints, config…",
+                    placeholder: "Search or jump to anything… (model, source, config)",
                     title: format!("Search ({})", mod_key()),
                     value: "{search}",
                     onmounted: move |e| *search_ref.write() = Some(e.data()),
-                    oninput: move |e| act!(set_search(e.value())),
-                    onkeydown: move |e| {
-                        if e.key() == Key::Escape {
+                    oninput: move |e| { hit_cursor.set(0); act!(set_search(e.value())); },
+                    onkeydown: move |e| match e.key() {
+                        Key::Escape => {
                             act!(set_search(String::new()));
+                            hit_cursor.set(0);
                             e.prevent_default();
                         }
+                        Key::ArrowDown => {
+                            let len = hits.with(|h| h.len());
+                            if len > 0 {
+                                let cur = hit_cursor.get().min(len - 1);
+                                hit_cursor.set((cur + 1) % len);
+                                e.prevent_default();
+                            }
+                        }
+                        Key::ArrowUp => {
+                            let len = hits.with(|h| h.len());
+                            if len > 0 {
+                                let cur = hit_cursor.get().min(len - 1);
+                                hit_cursor.set(if cur == 0 { len - 1 } else { cur - 1 });
+                                e.prevent_default();
+                            }
+                        }
+                        Key::Enter => {
+                            let len = hits.with(|h| h.len());
+                            if len > 0 {
+                                let cur = hit_cursor.get().min(len - 1);
+                                if let Some(hit) = hits.with(|h| h.get(cur).cloned()) {
+                                    e.prevent_default();
+                                    if act!(focus(hit.view.to_string(), hit.target_kind.to_string(), hit.target_id)).is_some() {
+                                        act!(set_search(String::new()));
+                                        hit_cursor.set(0);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     },
                 }
                 if !search.get().trim().is_empty() {
-                    span { class: "match-pill", "{match_count} match" }
-                    button { class: "search-clear", "data-t": "clear-search", "aria-label": "Clear search", onclick: move |_| act!(set_search(String::new())), "×" }
+                    span { class: "match-pill", "{hit_label}" }
+                    button { class: "search-clear", "data-t": "clear-search", "aria-label": "Clear search", onclick: move |_| { act!(set_search(String::new())); hit_cursor.set(0); }, "×" }
                 } else {
                     kbd { class: "search-kbd", "{mod_key()}" }
+                }
+                if !search.get().trim().is_empty() {
+                    { {
+                        let total = hits.with(|h| h.len());
+                        let cursor_now = hit_cursor.get().min(total.saturating_sub(1));
+                        let shown: Vec<SearchHit> = hits.with(|h| h.iter().take(18).cloned().collect());
+                        rsx! {
+                            div { class: "search-palette", "data-t": "search-results",
+                                div { class: "search-palette-head",
+                                    span { "{hit_label} across the model" }
+                                    span { class: "search-palette-hint", "↑↓ move · Enter open · Esc close" }
+                                }
+                                if shown.is_empty() {
+                                    div { class: "search-palette-empty", "No matching entities, fields, beans, endpoints, tables, messages, flows, config keys or files." }
+                                } else {
+                                    for (i, hit) in shown.into_iter().enumerate() {
+                                        button {
+                                            key: format!("{}-{}-{}", hit.kind, hit.label, hit.target_id),
+                                            class: format!("search-hit{}", if i == cursor_now { " active" } else { "" }),
+                                            "data-t": format!("search-hit-{i}"),
+                                            onclick: {
+                                                let target_view = hit.view.to_string();
+                                                let target_kind = hit.target_kind.to_string();
+                                                let target_id = hit.target_id.clone();
+                                                move |_| {
+                                                    if act!(focus(target_view.clone(), target_kind.clone(), target_id.clone())).is_some() {
+                                                        act!(set_search(String::new()));
+                                                        hit_cursor.set(0);
+                                                    }
+                                                }
+                                            },
+                                            span { class: "search-hit-icon", "{hit.icon}" }
+                                            div { class: "search-hit-text",
+                                                span { class: "search-hit-label", "{hit.label}" }
+                                                span { class: "search-hit-sub", "{hit.sub}" }
+                                            }
+                                            span { class: "search-hit-kind", "{hit.kind}" }
+                                        }
+                                    }
+                                    if total > 18 {
+                                        div { class: "search-palette-more", "Showing 18 of {total} — refine the query to narrow results" }
+                                    }
+                                }
+                            }
+                        }
+                    } }
                 }
             }
             div { class: "topbar-actions",

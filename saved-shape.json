@@ -4,6 +4,8 @@
       "active": "string",
       "booted": "bool",
       "busy": "bool",
+      "nav_back": [],
+      "nav_forward": [],
       "notice": "string",
       "projects": [],
       "run_log": "string",
@@ -14,6 +16,7 @@
         "id": "string",
         "kind": "string"
       },
+      "source_line": "number",
       "view": "string"
     },
     "methods": [
@@ -24,6 +27,8 @@
       "select",
       "focus",
       "clear_selection",
+      "back",
+      "forward",
       "set_search",
       "set_active",
       "scan_path",
@@ -41,6 +46,7 @@
       "patched",
       "open_endpoint_flow",
       "open_source",
+      "open_source_at",
       "jump_issue",
       "run_project",
       "run_started",

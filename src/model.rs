@@ -6,6 +6,7 @@
 pub struct Field {
     pub name: String,
     pub ty: String,
+    pub line: u32,
     pub column: String,
     pub is_id: bool,
     pub generated: bool,
@@ -139,6 +140,7 @@ pub struct Message {
     pub bean: String,
     pub detail: String,
     pub file: String,
+    pub line: u32,
 }
 
 #[aio::data]
@@ -254,4 +256,15 @@ pub struct ScanOutcome {
 pub struct Selection {
     pub kind: String,
     pub id: String,
+}
+
+/// One place in the workspace for back/forward navigation and breadcrumbs.
+#[aio::data]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NavLocation {
+    pub project: String,
+    pub view: String,
+    pub kind: String,
+    pub id: String,
+    pub line: u32,
 }

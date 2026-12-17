@@ -320,6 +320,8 @@ struct EdgeLine {
     x2: f64,
     y2: f64,
     kind: String,
+    from: String,
+    to: String,
     label: String,
 }
 
@@ -330,6 +332,7 @@ pub fn EntitiesView(project: Project, search: String) -> View {
     let p = project;
     let q = search;
     let n = p.entities.len();
+    let sel = part(|s| &s.selection);
     let (pos, width, height) = entity_layout(n);
     let centers: Vec<(f64, f64)> = pos.iter().map(|(x, y)| (x + ENTITY_W / 2.0, y + ENTITY_H / 2.0)).collect();
     let mut edges = Vec::new();
@@ -362,6 +365,8 @@ pub fn EntitiesView(project: Project, search: String) -> View {
                 x2: tx2,
                 y2: ty2,
                 kind: r.kind.clone(),
+                from: r.from.clone(),
+                to: r.to.clone(),
                 label: format!("{} → {}", r.from, r.to),
             });
         }
@@ -397,26 +402,53 @@ pub fn EntitiesView(project: Project, search: String) -> View {
             div { class: "graph-legend",
                 span { class: "legend-item", span { class: "legend-dot k-controller" } "Entity" }
                 span { class: "legend-item", span { class: "legend-line" } "Relation (1:N / N:1 / 1:1)" }
-                span { class: "legend-item", "Drag to pan · Scroll to zoom · Click a node to edit in the inspector" }
+                span { class: "legend-item", "Click to inspect · Double-click a node to open its source · Drag to pan · Scroll to zoom" }
                 if !q.trim().is_empty() { span { class: "legend-count", "{total} match(es)" } }
             }
             div { class: "graph-shell",
                 FittedZoom { class: "graph-zoom".to_string(), data_t: "entities-canvas".to_string(), content_width: width, content_height: height,
-                    div { class: "graph-stage", style: format!("width:{width}px; height:{height}px;"),
-                        svg { class: "graph-svg", width: "{width}", height: "{height}", view_box: format!("0 0 {width} {height}"),
-                            defs {
-                                marker { id: "arrow-entity", marker_width: "9", marker_height: "9", ref_x: "7", ref_y: "3.5", orient: "auto",
-                                    path { d: "M0,0 L0,7 L8,3.5 z", class: "arrow-head" }
+                    { {
+                        let sel_now = sel.get();
+                        let selected_entity: Option<String> = match sel_now.kind.as_str() {
+                            "entity" => sel_now.id.strip_prefix("entity:").map(str::to_string),
+                            "field" => sel_now.id.strip_prefix("entity:").and_then(|r| r.split_once('#')).map(|(name, _)| name.to_string()),
+                            _ => None,
+                        };
+                        let hot_edges: Vec<bool> = edges
+                            .iter()
+                            .map(|e| selected_entity.as_deref().is_some_and(|s| s == e.from || s == e.to))
+                            .collect();
+                        let related_nodes: Vec<bool> = nodes
+                            .iter()
+                            .map(|(e, ..)| {
+                                selected_entity.as_deref().is_some_and(|s| {
+                                    s != e.name
+                                        && p.relations.iter().any(|r| {
+                                            (r.from == s && r.to == e.name) || (r.to == s && r.from == e.name)
+                                        })
+                                })
+                            })
+                            .collect();
+                        rsx! {
+                            div { class: "graph-stage", style: format!("width:{width}px; height:{height}px;"),
+                                svg { class: "graph-svg", width: "{width}", height: "{height}", view_box: format!("0 0 {width} {height}"),
+                                    defs {
+                                        marker { id: "arrow-entity", marker_width: "9", marker_height: "9", ref_x: "7", ref_y: "3.5", orient: "auto",
+                                            path { d: "M0,0 L0,7 L8,3.5 z", class: "arrow-head" }
+                                        }
+                                    }
+                                    for (i, e) in edges.clone().into_iter().enumerate() {
+                                        path { key: "e{i}", class: format!("graph-edge edge-flow{}", if hot_edges.get(i).copied().unwrap_or(false) { " hot" } else { "" }), d: format!("M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}", e.x1, e.y1, (e.x1 + e.x2) / 2.0, e.y1, (e.x1 + e.x2) / 2.0, e.y2, e.x2, e.y2), marker_end: "url(#arrow-entity)", "data-label": "{e.label}",
+                                            title { "{e.kind} · {e.label}" }
+                                        }
+                                    }
+                                }
+                                for ((e, x, y, dim, rel_count, pk, preview), related) in nodes.clone().into_iter().zip(related_nodes).collect::<Vec<_>>() {
+                                    EntityNode { key: "{e.id}", entity: e, x, y, dim, related, rel_count, pk, preview }
                                 }
                             }
-                            for (i, e) in edges.clone().into_iter().enumerate() {
-                                path { key: "e{i}", class: "graph-edge edge-flow", d: format!("M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}", e.x1, e.y1, (e.x1 + e.x2) / 2.0, e.y1, (e.x1 + e.x2) / 2.0, e.y2, e.x2, e.y2), marker_end: "url(#arrow-entity)", "data-label": "{e.label}" }
-                            }
                         }
-                        for (e, x, y, dim, rel_count, pk, preview) in nodes {
-                            EntityNode { key: "{e.id}", entity: e, x, y, dim, rel_count, pk, preview }
-                        }
-                    }
+                    } }
                 }
             }
         }
@@ -429,6 +461,7 @@ fn EntityNode(
     x: f64,
     y: f64,
     dim: bool,
+    related: bool,
     rel_count: usize,
     pk: Vec<String>,
     preview: Vec<Field>,
@@ -436,12 +469,17 @@ fn EntityNode(
     let sel = part(|s| &s.selection);
     let e = entity;
     let eid = e.id.clone();
+    let file = e.file.clone();
+    let line = e.line;
+    let related_class = if related { " related" } else { "" };
     rsx! {
         button {
-            class: sel.with(|s| format!("graph-node entity-node{}{}", if s.kind == "entity" && s.id == e.id { " selected" } else { "" }, if dim { " dim" } else { "" })),
+            class: sel.with(|s| format!("graph-node entity-node{}{}{}", if s.kind == "entity" && s.id == e.id { " selected" } else { "" }, if dim { " dim" } else { "" }, related_class)),
             style: format!("left:{x}px; top:{y}px; width:{ENTITY_W}px; height:{ENTITY_H}px;"),
             "data-t": format!("entity-{}", e.name),
+            title: "Click to inspect · double-click to open source",
             onclick: move |_| act!(select("entity".into(), eid.clone())),
+            ondoubleclick: move |_| act!(open_source_at(file.clone(), line)),
             div { class: "entity-node-head",
                 span { class: "entity-node-icon", "▣" }
                 span { class: "entity-node-name", "{e.name}" }
@@ -467,9 +505,10 @@ fn EntityNode(
 pub fn ErView(project: Project, search: String) -> View {
     let p = project;
     let q = search;
+    let sel = part(|s| &s.selection);
     let (pos, width, height) = table_layout(&p.tables);
     let table_index = |name: &str| p.tables.iter().position(|t| t.name.eq_ignore_ascii_case(name));
-    let mut fk_edges: Vec<String> = Vec::new();
+    let mut fk_edges: Vec<(String, String, String, String)> = Vec::new();
     for (ti, t) in p.tables.iter().enumerate() {
         for (ci, c) in t.columns.iter().enumerate() {
             if c.fk.is_empty() {
@@ -481,22 +520,27 @@ pub fn ErView(project: Project, search: String) -> View {
                 let ref_h = table_height(p.tables[fi].columns.len().max(1));
                 let own_h = table_height(t.columns.len().max(1));
                 let y_col = ty + 56.0 + ci as f64 * 27.0 + 13.0;
-                if (tx - fx).abs() < 8.0 {
+                let d = if (tx - fx).abs() < 8.0 {
                     // Same column: connect vertically at the table centers (owning table border).
                     let midx = fx + ER_W / 2.0;
                     let (y1, y2) = if ty >= fy { (fy + ref_h, ty) } else { (fy, ty + own_h) };
                     let bend = (y1 + y2) / 2.0;
-                    fk_edges.push(format!(
-                        "M {midx:.1} {y1:.1} C {midx:.1} {bend:.1}, {midx:.1} {bend:.1}, {midx:.1} {y2:.1}"
-                    ));
+                    format!("M {midx:.1} {y1:.1} C {midx:.1} {bend:.1}, {midx:.1} {bend:.1}, {midx:.1} {y2:.1}")
                 } else {
                     let x1 = if tx > fx { fx + ER_W } else { fx };
                     let y1 = fy + ref_h * 0.45;
                     let x2 = if tx > fx { tx } else { tx + ER_W };
                     let y2 = y_col;
                     let mid = (x1 + x2) / 2.0;
-                    fk_edges.push(format!("M {x1:.1} {y1:.1} C {mid:.1} {y1:.1}, {mid:.1} {y2:.1}, {x2:.1} {y2:.1}"));
-                }
+                    format!("M {x1:.1} {y1:.1} C {mid:.1} {y1:.1}, {mid:.1} {y2:.1}, {x2:.1} {y2:.1}")
+                };
+                let target_name = p.tables[fi].name.clone();
+                fk_edges.push((
+                    d,
+                    t.name.clone(),
+                    target_name.clone(),
+                    format!("{}.{} → {}.{}", t.name, c.name, target_name, c.fk),
+                ));
             }
         }
     }
@@ -530,21 +574,57 @@ pub fn ErView(project: Project, search: String) -> View {
             }
             div { class: "graph-shell",
                 FittedZoom { class: "graph-zoom".to_string(), data_t: "er-canvas".to_string(), content_width: width, content_height: height, min_scale: 0.3,
-                    div { class: "graph-stage", style: format!("width:{width}px; height:{height}px;"),
-                        svg { class: "graph-svg", width: "{width}", height: "{height}", view_box: format!("0 0 {width} {height}"),
-                            defs {
-                                marker { id: "arrow-fk", marker_width: "9", marker_height: "9", ref_x: "7", ref_y: "3.5", orient: "auto",
-                                    path { d: "M0,0 L0,7 L8,3.5 z", class: "arrow-head-fk" }
+                    { {
+                        let sel_now = sel.get();
+                        let selected_table: Option<String> = match sel_now.kind.as_str() {
+                            "table" => sel_now.id.strip_prefix("table:").map(str::to_string),
+                            "column" => sel_now.id.strip_prefix("table:").and_then(|r| r.split_once('#')).map(|(name, _)| name.to_string()),
+                            _ => None,
+                        };
+                        let hot_edges: Vec<bool> = fk_edges
+                            .iter()
+                            .map(|(_, own, target, _)| {
+                                selected_table
+                                    .as_deref()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(own) || s.eq_ignore_ascii_case(target))
+                            })
+                            .collect();
+                        let related_nodes: Vec<bool> = table_nodes
+                            .iter()
+                            .map(|(t, ..)| {
+                                selected_table.as_deref().is_some_and(|s| {
+                                    !s.eq_ignore_ascii_case(&t.name)
+                                        && (t.columns.iter().any(|c| c.fk.eq_ignore_ascii_case(s))
+                                            || p.tables.iter().any(|other| {
+                                                other.name.eq_ignore_ascii_case(s)
+                                                    && other
+                                                        .columns
+                                                        .iter()
+                                                        .any(|c| c.fk.eq_ignore_ascii_case(&t.name))
+                                            }))
+                                })
+                            })
+                            .collect();
+                        rsx! {
+                            div { class: "graph-stage", style: format!("width:{width}px; height:{height}px;"),
+                                svg { class: "graph-svg", width: "{width}", height: "{height}", view_box: format!("0 0 {width} {height}"),
+                                    defs {
+                                        marker { id: "arrow-fk", marker_width: "9", marker_height: "9", ref_x: "7", ref_y: "3.5", orient: "auto",
+                                            path { d: "M0,0 L0,7 L8,3.5 z", class: "arrow-head-fk" }
+                                        }
+                                    }
+                                    for (i, (d, _own, _target, label)) in fk_edges.clone().into_iter().enumerate() {
+                                        path { key: "fk{i}", class: format!("graph-edge edge-fk edge-flow{}", if hot_edges.get(i).copied().unwrap_or(false) { " hot" } else { "" }), d: "{d}", marker_end: "url(#arrow-fk)",
+                                            title { "{label}" }
+                                        }
+                                    }
+                                }
+                                for ((t, x, y, th, dim, source_class), related) in table_nodes.clone().into_iter().zip(related_nodes).collect::<Vec<_>>() {
+                                    TableNode { key: "{t.id}", table: t, x, y, th, dim, related, source_class }
                                 }
                             }
-                            for (i, d) in fk_edges.clone().into_iter().enumerate() {
-                                path { key: "fk{i}", class: "graph-edge edge-fk edge-flow", d: "{d}", marker_end: "url(#arrow-fk)" }
-                            }
                         }
-                        for (t, x, y, th, dim, source_class) in table_nodes {
-                            TableNode { key: "{t.id}", table: t, x, y, th, dim, source_class }
-                        }
-                    }
+                    } }
                 }
             }
         }
@@ -552,13 +632,14 @@ pub fn ErView(project: Project, search: String) -> View {
 }
 
 #[component]
-fn TableNode(table: Table, x: f64, y: f64, th: f64, dim: bool, source_class: String) -> View {
+fn TableNode(table: Table, x: f64, y: f64, th: f64, dim: bool, related: bool, source_class: String) -> View {
     let sel = part(|s| &s.selection);
     let t = table;
     let tid = t.id.clone();
+    let related_class = if related { " related" } else { "" };
     rsx! {
         div {
-            class: format!("graph-node table-node{}{} {source_class}", if sel.with(|s| s.kind == "table" && s.id == t.id) { " selected" } else { "" }, if dim { " dim" } else { "" }),
+            class: format!("graph-node table-node{}{}{} {source_class}", sel.with(|s| if (s.kind == "table" && s.id == t.id) || (s.kind == "column" && s.id.starts_with(&format!("{}#", t.id))) { " selected" } else { "" }), if dim { " dim" } else { "" }, related_class),
             style: format!("left:{x}px; top:{y}px; width:{ER_W}px; height:{th}px;"),
             div { class: "table-head",
                 button { class: "table-title-btn", "data-t": format!("table-{}", t.name), onclick: move |_| act!(select("table".into(), tid.clone())),
@@ -593,6 +674,7 @@ fn TableNode(table: Table, x: f64, y: f64, th: f64, dim: bool, source_class: Str
 pub fn BeansView(project: Project, search: String) -> View {
     let p = project;
     let q = search;
+    let sel = part(|s| &s.selection);
     let (pos, width, height) = bean_layout(&p.beans);
     let layers = ["web", "service", "data", "messaging", "config", "component"];
     let present: Vec<&str> = layers.iter().copied().filter(|l| p.beans.iter().any(|b| b.layer == *l)).collect();
@@ -601,7 +683,7 @@ pub fn BeansView(project: Project, search: String) -> View {
         .enumerate()
         .map(|(i, l)| (l.to_string(), 48.0 + i as f64 * (BEAN_W + 64.0), kind_class(l).to_string()))
         .collect();
-    let mut di_edges: Vec<String> = Vec::new();
+    let mut di_edges: Vec<(String, String, String)> = Vec::new();
     for (i, b) in p.beans.iter().enumerate() {
         for dep in &b.dependencies {
             if let Some(j) = bean_node_index(&p.beans, dep) {
@@ -613,7 +695,11 @@ pub fn BeansView(project: Project, search: String) -> View {
                 let x2 = if to_right { tx } else { tx + BEAN_W };
                 let y2 = ty + BEAN_H / 2.0;
                 let mid = (x1 + x2) / 2.0;
-                di_edges.push(format!("M {x1:.1} {y1:.1} C {mid:.1} {y1:.1}, {mid:.1} {y2:.1}, {x2:.1} {y2:.1}"));
+                di_edges.push((
+                    format!("M {x1:.1} {y1:.1} C {mid:.1} {y1:.1}, {mid:.1} {y2:.1}, {x2:.1} {y2:.1}"),
+                    b.name.clone(),
+                    dep.clone(),
+                ));
             }
         }
     }
@@ -628,9 +714,10 @@ pub fn BeansView(project: Project, search: String) -> View {
             (b.clone(), x, y, dim, kind_class(&b.layer).to_string())
         })
         .collect();
+    let edge_count = di_edges.len();
     rsx! {
         div { class: "view graph-view",
-            ViewToolbar { title: "Beans & dependency injection", subtitle: format!("{} beans across {} layers · {} injection edges", p.stats.beans, present.len(), di_edges.len()), search: q.clone() }
+            ViewToolbar { title: "Beans & dependency injection", subtitle: format!("{} beans across {} layers · {} injection edges", p.stats.beans, present.len(), edge_count), search: q.clone() }
             div { class: "graph-legend",
                 for l in present.clone() {
                     span { key: "{l}", class: "legend-item", span { class: format!("legend-dot {}", kind_class(l)) } "{bean_layer_label(l)}" }
@@ -638,24 +725,52 @@ pub fn BeansView(project: Project, search: String) -> View {
             }
             div { class: "graph-shell",
                 FittedZoom { class: "graph-zoom".to_string(), data_t: "beans-canvas".to_string(), content_width: width, content_height: height, min_scale: 0.3,
-                    div { class: "graph-stage", style: format!("width:{width}px; height:{height}px;"),
-                        svg { class: "graph-svg", width: "{width}", height: "{height}", view_box: format!("0 0 {width} {height}"),
-                            defs {
-                                marker { id: "arrow-di", marker_width: "9", marker_height: "9", ref_x: "7", ref_y: "3.5", orient: "auto",
-                                    path { d: "M0,0 L0,7 L8,3.5 z", class: "arrow-head-di" }
+                    { {
+                        let sel_now = sel.get();
+                        let selected_bean: Option<String> = match sel_now.kind.as_str() {
+                            "bean" => sel_now.id.strip_prefix("bean:").map(str::to_string),
+                            "endpoint" => p.endpoints.iter().find(|e| e.id == sel_now.id).map(|e| e.controller.clone()),
+                            _ => None,
+                        };
+                        let hot_edges: Vec<bool> = di_edges
+                            .iter()
+                            .map(|(_, from, to)| selected_bean.as_deref().is_some_and(|s| s == from || s == to))
+                            .collect();
+                        let related_nodes: Vec<bool> = bean_nodes
+                            .iter()
+                            .map(|(b, ..)| {
+                                selected_bean.as_deref().is_some_and(|s| {
+                                    s != b.name
+                                        && (b.dependencies.iter().any(|d| d == s)
+                                            || p.beans.iter().any(|other| {
+                                                other.name == s && other.dependencies.contains(&b.name)
+                                            }))
+                                })
+                            })
+                            .collect();
+                        rsx! {
+                            div { class: "graph-stage", style: format!("width:{width}px; height:{height}px;"),
+                                svg { class: "graph-svg", width: "{width}", height: "{height}", view_box: format!("0 0 {width} {height}"),
+                                    defs {
+                                        marker { id: "arrow-di", marker_width: "9", marker_height: "9", ref_x: "7", ref_y: "3.5", orient: "auto",
+                                            path { d: "M0,0 L0,7 L8,3.5 z", class: "arrow-head-di" }
+                                        }
+                                    }
+                                    for (i, (d, from, to)) in di_edges.clone().into_iter().enumerate() {
+                                        path { key: "di{i}", class: format!("graph-edge edge-di edge-flow{}", if hot_edges.get(i).copied().unwrap_or(false) { " hot" } else { "" }), d: "{d}", marker_end: "url(#arrow-di)",
+                                            title { "{from} injects {to}" }
+                                        }
+                                    }
+                                }
+                                for (l, lx, lcls) in layer_headers.clone() {
+                                    div { key: "{l}", class: format!("layer-header {lcls}"), style: format!("left:{lx:.1}px; top:14px; width:{BEAN_W}px;"), "{bean_layer_label(&l)}" }
+                                }
+                                for ((b, x, y, dim, cls), related) in bean_nodes.clone().into_iter().zip(related_nodes).collect::<Vec<_>>() {
+                                    BeanNode { key: "{b.id}", bean: b, x, y, dim, related, cls }
                                 }
                             }
-                            for (i, d) in di_edges.clone().into_iter().enumerate() {
-                                path { key: "di{i}", class: "graph-edge edge-di edge-flow", d: "{d}", marker_end: "url(#arrow-di)" }
-                            }
                         }
-                        for (l, lx, lcls) in layer_headers.clone() {
-                            div { key: "{l}", class: format!("layer-header {lcls}"), style: format!("left:{lx:.1}px; top:14px; width:{BEAN_W}px;"), "{bean_layer_label(&l)}" }
-                        }
-                        for (b, x, y, dim, cls) in bean_nodes {
-                            BeanNode { key: "{b.id}", bean: b, x, y, dim, cls }
-                        }
-                    }
+                    } }
                 }
             }
         }
@@ -663,18 +778,23 @@ pub fn BeansView(project: Project, search: String) -> View {
 }
 
 #[component]
-fn BeanNode(bean: Bean, x: f64, y: f64, dim: bool, cls: String) -> View {
+fn BeanNode(bean: Bean, x: f64, y: f64, dim: bool, related: bool, cls: String) -> View {
     let sel = part(|s| &s.selection);
     let b = bean;
     let id = b.id.clone();
+    let file = b.file.clone();
+    let line = b.line;
     let mcount = b.methods.len();
     let dep_count = b.dependencies.len();
+    let related_class = if related { " related" } else { "" };
     rsx! {
         button {
-            class: sel.with(|s| format!("graph-node bean-node {cls}{}{}", if s.kind == "bean" && s.id == b.id { " selected" } else { "" }, if dim { " dim" } else { "" })),
+            class: sel.with(|s| format!("graph-node bean-node {cls}{}{}{}", if s.kind == "bean" && s.id == b.id { " selected" } else { "" }, if dim { " dim" } else { "" }, related_class)),
             style: format!("left:{x}px; top:{y}px; width:{BEAN_W}px; height:{BEAN_H}px;"),
             "data-t": format!("bean-{}", b.name),
+            title: "Click to inspect · double-click to open source",
             onclick: move |_| act!(select("bean".into(), id.clone())),
+            ondoubleclick: move |_| act!(open_source_at(file.clone(), line)),
             div { class: "bean-head",
                 span { class: "bean-icon", "{stereotype_icon(&b)}" }
                 span { class: "bean-name", "{b.name}" }
@@ -727,9 +847,14 @@ fn EndpointCard(endpoint: Endpoint) -> View {
     let e = endpoint;
     let eid = e.id.clone();
     let eid2 = e.id.clone();
+    let file = e.file.clone();
+    let line = e.line;
     rsx! {
         div { class: "endpoint-card", "data-t": format!("endpoint-{}-{}-{}", e.method, e.controller, e.handler),
-            button { class: "endpoint-main", "data-t": format!("endpoint-open-{}-{}-{}", e.method, e.controller, e.handler), onclick: move |_| act!(select("endpoint".into(), eid.clone())),
+            button { class: "endpoint-main", "data-t": format!("endpoint-open-{}-{}-{}", e.method, e.controller, e.handler),
+                title: "Click to inspect · double-click to open handler source",
+                onclick: move |_| act!(select("endpoint".into(), eid.clone())),
+                ondoubleclick: move |_| act!(open_source_at(file.clone(), line)),
                 div { class: "endpoint-top",
                     span { class: format!("http-badge {}", method_class(&e.method)), "{e.method}" }
                     code { class: "endpoint-path", "{e.path}" }
@@ -789,6 +914,22 @@ pub fn FlowsView(project: Project, search: String) -> View {
                     } else {
                         flows.first().cloned()
                     };
+                    let active_idx = chosen.as_ref().and_then(|f| {
+                        if s.kind == "step" {
+                            f.steps.iter().position(|step| format!("{}#{}", f.id, step.id) == s.id)
+                        } else {
+                            None
+                        }
+                    });
+                    let step_target = |idx: usize| -> Option<String> {
+                        chosen.as_ref().and_then(|f| f.steps.get(idx).map(|step| format!("{}#{}", f.id, step.id)))
+                    };
+                    let prev_target = active_idx.and_then(|i| if i > 0 { step_target(i - 1) } else { None });
+                    let next_target = match active_idx {
+                        Some(i) => step_target(i + 1),
+                        None => step_target(0),
+                    };
+                    let step_count = chosen.as_ref().map(|f| f.steps.len()).unwrap_or(0);
                     match chosen {
                         Some(flow) => rsx! {
                             div { class: "flow-main",
@@ -797,9 +938,30 @@ pub fn FlowsView(project: Project, search: String) -> View {
                                         h3 { "{flow.name}" }
                                         p { "{flow.trigger} · {flow.description}" }
                                     }
-                                    button { class: "link-btn", "data-t": "flow-inspector", onclick: { let id = flow.id.clone(); move |_| act!(select("flow".into(), id.clone())) }, "Flow details in inspector →" }
+                                    div { class: "flow-head-actions",
+                                        div { class: "step-stepper", "aria-label": "Step through flow",
+                                            button {
+                                                class: "btn small", "data-t": "flow-prev-step", disabled: prev_target.is_none(),
+                                                title: "Previous step",
+                                                onclick: { let target = prev_target.clone(); move |_| { if let Some(t) = target.clone() { act!(select("step".into(), t)); } } },
+                                                "◀ Prev"
+                                            }
+                                            if let Some(idx) = active_idx {
+                                                span { class: "step-counter", "{idx + 1} / {step_count}" }
+                                            } else {
+                                                span { class: "step-counter muted", "0 / {step_count}" }
+                                            }
+                                            button {
+                                                class: "btn small", "data-t": "flow-next-step", disabled: next_target.is_none(),
+                                                title: "Next step",
+                                                onclick: { let target = next_target.clone(); move |_| { if let Some(t) = target.clone() { act!(select("step".into(), t)); } } },
+                                                "Next ▶"
+                                            }
+                                        }
+                                        button { class: "link-btn", "data-t": "flow-inspector", onclick: { let id = flow.id.clone(); move |_| act!(select("flow".into(), id.clone())) }, "Flow details →" }
+                                    }
                                 }
-                                SequenceDiagram { key: "{flow.id}", flow: flow.clone() }
+                                SequenceDiagram { key: "{flow.id}", flow: flow.clone(), active_step: active_idx }
                             }
                         },
                         None => rsx! { div { class: "flow-main", {empty_state("No flows match", "Clear the search to see all traced flows.")} } },
@@ -829,8 +991,10 @@ fn FlowCard(index: usize, flow: Flow) -> View {
     }
 }
 
+type SeqChip = (usize, String, String, String, String, f64, f64, String, u32, bool);
+
 #[component]
-fn SequenceDiagram(flow: Flow) -> View {
+fn SequenceDiagram(flow: Flow, #[props(default)] active_step: Option<usize>) -> View {
     let steps = flow.steps.clone();
     let flow_id = flow.id.clone();
     let mut actors: Vec<String> = Vec::new();
@@ -857,7 +1021,13 @@ fn SequenceDiagram(flow: Flow) -> View {
         let cx = lane_pos(&actor);
         let x1 = if prev_actor.is_empty() { cx } else { lane_pos(&prev_actor) };
         let self_loop = !prev_actor.is_empty() && prev_actor == actor;
-        arrows.push((x1, y, cx, y, self_loop, kind_class(&s.kind).to_string()));
+        let mut cls = format!("edge-seq {}", kind_class(&s.kind));
+        if active_step == Some(i) {
+            cls.push_str(" hot");
+        } else if active_step.is_some() {
+            cls.push_str(" dim");
+        }
+        arrows.push((x1, y, cx, y, self_loop, cls));
         prev_actor = actor;
     }
     let actor_headers: Vec<(String, f64, String)> = actors
@@ -875,7 +1045,7 @@ fn SequenceDiagram(flow: Flow) -> View {
         })
         .collect();
     let lifelines: Vec<(usize, f64)> = actors.iter().enumerate().map(|(i, _)| (i, left + i as f64 * lane_w)).collect();
-    let chips: Vec<(usize, String, String, String, String, f64, f64)> = steps
+    let chips: Vec<SeqChip> = steps
         .iter()
         .enumerate()
         .map(|(i, s)| {
@@ -886,14 +1056,26 @@ fn SequenceDiagram(flow: Flow) -> View {
             let self_loop = i > 0 && (x1 - cx).abs() < 1.0;
             let label_x = if self_loop { cx + 34.0 } else { (x1 + cx) / 2.0 };
             let step_id = format!("{flow_id}#{}", s.id);
-            (i, step_id, kind_class(&s.kind).to_string(), s.label.clone(), s.id.clone(), label_x, y - 22.0)
+            let dim = active_step.is_some_and(|active| active != i);
+            (
+                i,
+                step_id,
+                kind_class(&s.kind).to_string(),
+                s.label.clone(),
+                s.id.clone(),
+                label_x,
+                y - 22.0,
+                s.file.clone(),
+                s.line,
+                dim,
+            )
         })
         .collect();
     rsx! {
         div { class: "sequence-wrap",
             div { class: "sequence-legend",
                 span { class: "legend-item", "Sequence view · animated request path" }
-                span { class: "legend-item", "Click a step label to inspect its source" }
+                span { class: "legend-item", "Click a step to inspect · double-click to open source · active step highlighted" }
             }
             FittedZoom { class: "sequence-zoom".to_string(), data_t: "sequence-canvas".to_string(), content_width: width, content_height: height,
                 div { class: "sequence-stage", style: format!("width:{width}px; height:{height}px;"),
@@ -909,9 +1091,9 @@ fn SequenceDiagram(flow: Flow) -> View {
                         for (i, a) in arrows.clone().into_iter().enumerate() {
                             g { key: "arr{i}",
                                 if a.4 {
-                                    path { class: format!("edge-seq {}", a.5), d: format!("M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}", a.0, a.1, a.0 + 58.0, a.1, a.0 + 58.0, a.1 + 22.0, a.0, a.1 + 22.0), marker_end: "url(#arrow-seq)" }
+                                    path { class: a.5, d: format!("M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}", a.0, a.1, a.0 + 58.0, a.1, a.0 + 58.0, a.1 + 22.0, a.0, a.1 + 22.0), marker_end: "url(#arrow-seq)" }
                                 } else {
-                                    line { class: format!("edge-seq {}", a.5), x1: format!("{:.1}", a.0), y1: format!("{:.1}", a.1), x2: format!("{:.1}", a.2), y2: format!("{:.1}", a.3), marker_end: "url(#arrow-seq)" }
+                                    line { class: a.5, x1: format!("{:.1}", a.0), y1: format!("{:.1}", a.1), x2: format!("{:.1}", a.2), y2: format!("{:.1}", a.3), marker_end: "url(#arrow-seq)" }
                                 }
                             }
                         }
@@ -919,8 +1101,8 @@ fn SequenceDiagram(flow: Flow) -> View {
                     for (i, (name, x, cls)) in actor_headers.clone().into_iter().enumerate() {
                         div { key: "actor{i}", class: format!("actor-head {cls}"), style: format!("left:{x:.1}px; top:20px; width:166px;"), "{name}" }
                     }
-                    for (idx, sid, kcls, label, step_id, label_x, y) in chips.clone().into_iter() {
-                        StepChip { key: "{step_id}", idx, sid, kcls, label, label_x, y }
+                    for (idx, sid, kcls, label, step_id, label_x, y, file, line, dim) in chips.clone().into_iter() {
+                        StepChip { key: "{step_id}", idx, sid, kcls, label, label_x, y, file, line, dim }
                     }
                 }
             }
@@ -929,15 +1111,33 @@ fn SequenceDiagram(flow: Flow) -> View {
 }
 
 #[component]
-fn StepChip(idx: usize, sid: String, kcls: String, label: String, label_x: f64, y: f64) -> View {
+fn StepChip(
+    idx: usize,
+    sid: String,
+    kcls: String,
+    label: String,
+    label_x: f64,
+    y: f64,
+    file: String,
+    line: u32,
+    dim: bool,
+) -> View {
     let sel = part(|s| &s.selection);
     let sid_click = sid.clone();
+    let dim_class = if dim { " dim" } else { "" };
+    let title = if line > 0 {
+        format!("Click to inspect · double-click to open source at line {line}")
+    } else {
+        "Click to inspect · double-click to open source".to_string()
+    };
     rsx! {
         button {
-            class: sel.with(|st| format!("step-chip {kcls}{}", if st.kind == "step" && st.id == sid { " selected" } else { "" })),
+            class: sel.with(|st| format!("step-chip {kcls}{}{dim_class}", if st.kind == "step" && st.id == sid { " selected" } else { "" })),
             style: format!("left:{label_x:.1}px; top:{y:.1}px;"),
             "data-t": format!("step-{idx}"),
+            title: "{title}",
             onclick: move |_| act!(select("step".into(), sid_click.clone())),
+            ondoubleclick: move |_| act!(open_source_at(file.clone(), line)),
             span { class: "step-index", "{idx + 1}" }
             span { class: "step-label", "{label}" }
         }
@@ -950,6 +1150,7 @@ fn StepChip(idx: usize, sid: String, kcls: String, label: String, label_x: f64, 
 pub fn MessagingView(project: Project, search: String) -> View {
     let p = project;
     let q = search;
+    let sel = part(|s| &s.selection);
     let topo = topology(&p);
     let kinds: Vec<String> = {
         let mut v: Vec<String> = Vec::new();
@@ -960,7 +1161,8 @@ pub fn MessagingView(project: Project, search: String) -> View {
         }
         v
     };
-    let mut paths: Vec<(String, String, String)> = Vec::new();
+    // (path, class, owner bean, channel key, tooltip)
+    let mut paths: Vec<(String, String, String, String, String)> = Vec::new();
     for pr in &topo.producers {
         if let Some(ci) = topo.channels.iter().position(|c| c.kind == pr.kind && c.channel == pr.channel)
             && let Some(pi) = topo.producers.iter().position(|x| x.key == pr.key)
@@ -974,7 +1176,9 @@ pub fn MessagingView(project: Project, search: String) -> View {
             paths.push((
                 format!("M {x1:.1} {y1:.1} C {:.1} {y1:.1}, {:.1} {y2:.1}, {x2:.1} {y2:.1}", x1 + 70.0, x2 - 70.0),
                 msg_class(&pr.kind).to_string(),
-                format!("{}:{}", pr.key, ci),
+                pr.bean.clone(),
+                format!("{}:{}", pr.kind, pr.channel),
+                format!("{}.{}() → {} ({})", pr.bean, pr.handler, pr.channel, pr.kind),
             ));
         }
     }
@@ -991,7 +1195,9 @@ pub fn MessagingView(project: Project, search: String) -> View {
             paths.push((
                 format!("M {x1:.1} {y1:.1} C {:.1} {y1:.1}, {:.1} {y2:.1}, {x2:.1} {y2:.1}", x1 + 70.0, x2 - 70.0),
                 msg_class(&co.kind).to_string(),
-                format!("{}:{}", co.key, ci),
+                co.bean.clone(),
+                format!("{}:{}", co.kind, co.channel),
+                format!("{} → {}.{}() ({})", co.channel, co.bean, co.handler, co.kind),
             ));
         }
     }
@@ -1003,30 +1209,30 @@ pub fn MessagingView(project: Project, search: String) -> View {
     let k_pos = topo.k_pos.clone();
     let tw = topo.width;
     let th = topo.height;
-    let producer_cards: Vec<(ProducerNode, f64, f64, bool)> = producers
+    let producer_cards: Vec<(ProducerNode, f64, f64, bool, String)> = producers
         .iter()
         .enumerate()
         .map(|(i, pr)| {
             let (x, y) = p_pos[i];
             let dim = !matches(&q, &[&pr.channel, &pr.bean, &pr.handler, &pr.kind]);
-            (pr.clone(), x, y, dim)
+            (pr.clone(), x, y, dim, format!("{}:{}", pr.kind, pr.channel))
         })
         .collect();
-    let channel_cards: Vec<(ChannelNode, f64, f64)> = channels
+    let channel_cards: Vec<(ChannelNode, f64, f64, String)> = channels
         .iter()
         .enumerate()
         .map(|(i, ch)| {
             let (x, y) = c_pos[i];
-            (ch.clone(), x, y)
+            (ch.clone(), x, y, ch.key.clone())
         })
         .collect();
-    let consumer_cards: Vec<(ConsumerNode, f64, f64, bool)> = consumers
+    let consumer_cards: Vec<(ConsumerNode, f64, f64, bool, String)> = consumers
         .iter()
         .enumerate()
         .map(|(i, co)| {
             let (x, y) = k_pos[i];
             let dim = !matches(&q, &[&co.channel, &co.bean, &co.handler, &co.kind]);
-            (co.clone(), x, y, dim)
+            (co.clone(), x, y, dim, format!("{}:{}", co.kind, co.channel))
         })
         .collect();
     rsx! {
@@ -1038,30 +1244,54 @@ pub fn MessagingView(project: Project, search: String) -> View {
             }
             div { class: "graph-shell",
                 FittedZoom { class: "graph-zoom".to_string(), data_t: "messaging-canvas".to_string(), content_width: tw, content_height: th, min_scale: 0.3,
-                    div { class: "graph-stage", style: format!("width:{tw:.0}px; height:{th:.0}px;"),
-                        svg { class: "graph-svg", width: "{tw:.0}", height: "{th:.0}", view_box: format!("0 0 {tw:.0} {th:.0}"),
-                            for (i, (d, cls, _)) in paths.clone().into_iter().enumerate() {
-                                path { key: "mp{i}", class: format!("graph-edge edge-msg edge-flow {cls}"), d: "{d}", marker_end: "url(#arrow-msg)" }
-                            }
-                            defs {
-                                marker { id: "arrow-msg", marker_width: "9", marker_height: "9", ref_x: "7", ref_y: "3.5", orient: "auto",
-                                    path { d: "M0,0 L0,7 L8,3.5 z", class: "arrow-head-msg" }
+                    { {
+                        let sel_now = sel.get();
+                        let selected_bean = match sel_now.kind.as_str() {
+                            "bean" => sel_now.id.strip_prefix("bean:").map(str::to_string),
+                            "message" => p.messages.iter().find(|m| m.id == sel_now.id).map(|m| m.bean.clone()),
+                            _ => None,
+                        };
+                        let selected_channel = if sel_now.kind == "message" {
+                            p.messages.iter().find(|m| m.id == sel_now.id).map(|m| format!("{}:{}", m.kind, m.channel))
+                        } else {
+                            None
+                        };
+                        let hot_paths: Vec<bool> = paths
+                            .iter()
+                            .map(|(_, _, bean, channel_key, _)| {
+                                selected_bean.as_deref() == Some(bean.as_str())
+                                    || selected_channel.as_deref() == Some(channel_key.as_str())
+                            })
+                            .collect();
+                        rsx! {
+                            div { class: "graph-stage", style: format!("width:{tw:.0}px; height:{th:.0}px;"),
+                                svg { class: "graph-svg", width: "{tw:.0}", height: "{th:.0}", view_box: format!("0 0 {tw:.0} {th:.0}"),
+                                    for (i, (d, cls, _bean, _channel_key, label)) in paths.clone().into_iter().enumerate() {
+                                        path { key: "mp{i}", class: format!("graph-edge edge-msg edge-flow {cls}{}", if hot_paths.get(i).copied().unwrap_or(false) { " hot" } else { "" }), d: "{d}", marker_end: "url(#arrow-msg)",
+                                            title { "{label}" }
+                                        }
+                                    }
+                                    defs {
+                                        marker { id: "arrow-msg", marker_width: "9", marker_height: "9", ref_x: "7", ref_y: "3.5", orient: "auto",
+                                            path { d: "M0,0 L0,7 L8,3.5 z", class: "arrow-head-msg" }
+                                        }
+                                    }
+                                }
+                                div { class: "topo-col-label", style: format!("left:{:.0}px; top:8px;", topo_col_x(0)), "Producers" }
+                                div { class: "topo-col-label", style: format!("left:{:.0}px; top:8px;", topo_col_x(1)), "Channels · brokers" }
+                                div { class: "topo-col-label", style: format!("left:{:.0}px; top:8px;", topo_col_x(2)), "Consumers" }
+                                for (pr, x, y, dim, channel_key) in producer_cards.clone() {
+                                    ProducerCard { key: "p-{pr.key}", node: pr, x, y, dim, related: selected_channel.as_deref() == Some(channel_key.as_str()) }
+                                }
+                                for (ch, x, y, channel_key) in channel_cards.clone() {
+                                    ChannelCard { key: "c-{ch.key}", node: ch, x, y, related: selected_channel.as_deref() == Some(channel_key.as_str()) }
+                                }
+                                for (co, x, y, dim, channel_key) in consumer_cards.clone() {
+                                    ConsumerCard { key: "k-{co.key}", node: co, x, y, dim, related: selected_channel.as_deref() == Some(channel_key.as_str()) }
                                 }
                             }
                         }
-                        div { class: "topo-col-label", style: format!("left:{:.0}px; top:8px;", topo_col_x(0)), "Producers" }
-                        div { class: "topo-col-label", style: format!("left:{:.0}px; top:8px;", topo_col_x(1)), "Channels · brokers" }
-                        div { class: "topo-col-label", style: format!("left:{:.0}px; top:8px;", topo_col_x(2)), "Consumers" }
-                        for (pr, x, y, dim) in producer_cards {
-                            ProducerCard { key: "p-{pr.key}", node: pr, x, y, dim }
-                        }
-                        for (ch, x, y) in channel_cards {
-                            ChannelCard { key: "c-{ch.key}", node: ch, x, y }
-                        }
-                        for (co, x, y, dim) in consumer_cards {
-                            ConsumerCard { key: "k-{co.key}", node: co, x, y, dim }
-                        }
-                    }
+                    } }
                 }
             }
         }
@@ -1069,13 +1299,14 @@ pub fn MessagingView(project: Project, search: String) -> View {
 }
 
 #[component]
-fn ProducerCard(node: ProducerNode, x: f64, y: f64, dim: bool) -> View {
+fn ProducerCard(node: ProducerNode, x: f64, y: f64, dim: bool, related: bool) -> View {
     let sel = part(|s| &s.selection);
     let pr = node;
     let bean_id = format!("bean:{}", pr.bean);
     let bean_id_click = bean_id.clone();
+    let related_class = if related { " related" } else { "" };
     rsx! {
-        button { class: sel.with(|s| format!("graph-node topo-node producer-node {}{}{}", msg_class(&pr.kind), if s.kind == "bean" && s.id == bean_id { " selected" } else { "" }, if dim { " dim" } else { "" })),
+        button { class: sel.with(|s| format!("graph-node topo-node producer-node {}{}{}{}", msg_class(&pr.kind), if s.kind == "bean" && s.id == bean_id { " selected" } else { "" }, if dim { " dim" } else { "" }, related_class)),
             style: format!("left:{x:.0}px; top:{y:.0}px; width:{TOPO_W}px; height:{TOPO_H}px;"),
             onclick: move |_| act!(select("bean".into(), bean_id_click.clone())),
             div { class: "topo-node-head", span { class: "topo-dir", "PUB" }, span { class: format!("topo-kind {}", msg_class(&pr.kind)), "{pr.kind}" } }
@@ -1087,12 +1318,13 @@ fn ProducerCard(node: ProducerNode, x: f64, y: f64, dim: bool) -> View {
 }
 
 #[component]
-fn ChannelCard(node: ChannelNode, x: f64, y: f64) -> View {
+fn ChannelCard(node: ChannelNode, x: f64, y: f64, related: bool) -> View {
     let sel = part(|s| &s.selection);
     let ch = node;
     let mid = ch.message_id.clone();
+    let related_class = if related { " related" } else { "" };
     rsx! {
-        button { class: sel.with(|s| format!("graph-node topo-node channel-node {}{}", msg_class(&ch.kind), if s.kind == "message" && s.id == ch.message_id { " selected" } else { "" })),
+        button { class: sel.with(|s| format!("graph-node topo-node channel-node {}{}{}", msg_class(&ch.kind), if s.kind == "message" && s.id == ch.message_id { " selected" } else { "" }, related_class)),
             style: format!("left:{x:.0}px; top:{y:.0}px; width:{TOPO_W}px; height:{:.0}px;", TOPO_H + 14.0),
             onclick: move |_| act!(select("message".into(), mid.clone())),
             div { class: "topo-node-head", span { class: format!("topo-kind {}", msg_class(&ch.kind)), "{ch.kind}" }, span { class: "topo-channel-badge", "channel" } }
@@ -1104,13 +1336,14 @@ fn ChannelCard(node: ChannelNode, x: f64, y: f64) -> View {
 }
 
 #[component]
-fn ConsumerCard(node: ConsumerNode, x: f64, y: f64, dim: bool) -> View {
+fn ConsumerCard(node: ConsumerNode, x: f64, y: f64, dim: bool, related: bool) -> View {
     let sel = part(|s| &s.selection);
     let co = node;
     let bean_id = format!("bean:{}", co.bean);
     let bean_id_click = bean_id.clone();
+    let related_class = if related { " related" } else { "" };
     rsx! {
-        button { class: sel.with(|s| format!("graph-node topo-node consumer-node {}{}{}", msg_class(&co.kind), if s.kind == "bean" && s.id == bean_id { " selected" } else { "" }, if dim { " dim" } else { "" })),
+        button { class: sel.with(|s| format!("graph-node topo-node consumer-node {}{}{}{}", msg_class(&co.kind), if s.kind == "bean" && s.id == bean_id { " selected" } else { "" }, if dim { " dim" } else { "" }, related_class)),
             style: format!("left:{x:.0}px; top:{y:.0}px; width:{TOPO_W}px; height:{TOPO_H}px;"),
             onclick: move |_| act!(select("bean".into(), bean_id_click.clone())),
             div { class: "topo-node-head", span { class: "topo-dir", "SUB" }, span { class: format!("topo-kind {}", msg_class(&co.kind)), "{co.kind}" } }
@@ -1277,12 +1510,27 @@ pub fn SourceView(project: Project, search: String) -> View {
     let p = project;
     let q = search;
     let sel = part(|s| &s.selection);
+    let source_line = part(|s| &s.source_line);
     let files: Vec<SourceFile> = p.files.iter().filter(|f| matches(&q, &[&f.path, &f.content])).cloned().collect();
+    effect(move || {
+        let line = source_line.get();
+        let s = sel.get();
+        if s.kind == "file" {
+            if line > 0 {
+                aio::ui::window::reveal_id(&format!("source-line-{line}"), true);
+            } else {
+                aio::ui::window::set_scroll(".code-scroll", 0.0);
+            }
+        }
+    });
     rsx! {
         div { class: "view source-view",
             ViewToolbar { title: "Source explorer", subtitle: format!("{} files · {} lines · read any Java, SQL, XML or config file", p.stats.files, p.stats.loc), search: q.clone() }
             div { class: "source-layout",
                 div { class: "source-tree",
+                    if files.is_empty() {
+                        div { class: "source-empty-note", "No files match the search." }
+                    }
                     for f in files.clone() {
                         FileRow { key: "{f.path}", file: f }
                     }
@@ -1290,34 +1538,33 @@ pub fn SourceView(project: Project, search: String) -> View {
                 div { class: "source-main",
                     { {
                         let s = sel.get();
+                        let target_line = source_line.get();
                         let chosen: Option<SourceFile> = if s.kind == "file" {
-                            files.iter().find(|f| f.path == s.id).cloned()
+                            p.files.iter().find(|f| f.path == s.id).cloned()
                         } else {
-                            files.iter().find(|f| f.kind == "Java").cloned().or_else(|| files.first().cloned())
+                            files.iter().find(|f| f.kind == "Java").cloned().or_else(|| p.files.first().cloned())
                         };
                         match chosen {
                             Some(f) => {
-                                let lines: Vec<String> = f.content.lines().map(|l| l.to_string()).collect();
+                                let styled = code_highlight_lines(&f.content);
                                 let qq = q.clone();
+                                let line_total = styled.len();
                                 rsx! {
                                     div { class: "source-head",
                                         span { class: "source-kind", "{f.kind}" }
                                         code { class: "source-path", "{f.path}" }
                                         span { class: "source-meta", "{f.lines} lines · {} bytes", f.size }
-                                        if f.path.ends_with(".java") || f.path.ends_with(".sql") || f.path.ends_with(".properties") || f.path.ends_with(".yml") {
-                                            button { class: "link-btn", onclick: { let path = f.path.clone(); move |_| act!(open_source(path.clone())) }, "Open in explorer" }
+                                        if target_line > 0 && target_line as usize <= line_total {
+                                            span { class: "source-line-chip", "line {target_line}" }
                                         }
                                     }
                                     div { class: "code-scroll",
-                                        pre { class: "code-block",
-                                            for (i, line) in lines.clone().into_iter().enumerate() {
-                                                div { key: "{i}", class: format!("code-line{}", if line.trim().is_empty() { " blank" } else { "" }),
-                                                    span { class: "line-no", "{i + 1}" }
-                                                    code { class: "line-code",
-                                                        for (si, (txt, hl)) in highlight_segments(&line, &qq).into_iter().enumerate() {
-                                                            span { key: "{i}-{si}", class: if hl { "hl" } else { "plain" }, "{txt}" }
-                                                        }
-                                                    }
+                                        if styled.is_empty() {
+                                            div { class: "source-empty-note", "This file is empty." }
+                                        } else {
+                                            pre { class: "code-block",
+                                                for (i, segs) in styled.into_iter().enumerate() {
+                                                    CodeLine { key: "{i}", index: i, segs, target_line, query: qq.clone() }
                                                 }
                                             }
                                         }
@@ -1328,6 +1575,39 @@ pub fn SourceView(project: Project, search: String) -> View {
                         }
                     } }
                 }
+            }
+        }
+    }
+}
+
+#[component]
+fn CodeLine(index: usize, segs: Vec<CodeSeg>, target_line: u32, query: String) -> View {
+    let is_target = target_line == (index + 1) as u32;
+    let is_blank = segs.iter().all(|seg| seg.text.trim().is_empty());
+    let line_class =
+        format!("code-line{}{}", if is_target { " target" } else { "" }, if is_blank { " blank" } else { "" });
+    rsx! {
+        div { id: format!("source-line-{}", index + 1), "data-t": format!("source-line-{}", index + 1), class: line_class,
+            span { class: "line-no", "{index + 1}" }
+            code { class: "line-code",
+                for (si, seg) in segs.into_iter().enumerate() {
+                    CodeSegView { key: "{si}", seg, query: query.clone() }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn CodeSegView(seg: CodeSeg, query: String) -> View {
+    let base = format!("tok-{}", seg.class);
+    if query.trim().is_empty() {
+        rsx! { span { class: base, "{seg.text}" } }
+    } else {
+        let parts = highlight_segments(&seg.text, &query);
+        rsx! {
+            for (qsi, (txt, hl)) in parts.into_iter().enumerate() {
+                span { key: "{qsi}", class: if hl { format!("{base} hl") } else { base.clone() }, "{txt}" }
             }
         }
     }

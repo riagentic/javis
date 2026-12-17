@@ -39,6 +39,12 @@ pub struct Javis {
     pub run_project: String,
     pub run_status: String,
     pub run_log: String,
+    #[transient]
+    pub source_line: u32,
+    #[transient]
+    pub nav_back: Vec<NavLocation>,
+    #[transient]
+    pub nav_forward: Vec<NavLocation>,
 }
 
 impl Javis {
@@ -52,6 +58,96 @@ impl Javis {
         self.run_status.starts_with("running")
             || self.run_status.starts_with("starting")
             || self.run_status.starts_with("stopping")
+    }
+    fn current_location(&self) -> NavLocation {
+        NavLocation {
+            project: self.active.clone(),
+            view: self.view.clone(),
+            kind: self.selection.kind.clone(),
+            id: self.selection.id.clone(),
+            line: self.source_line,
+        }
+    }
+    fn apply_location(&mut self, loc: NavLocation) {
+        if !loc.project.is_empty() && self.active != loc.project && self.projects.iter().any(|p| p.id == loc.project) {
+            self.active = loc.project.clone();
+            self.search.clear();
+        }
+        if VIEWS.iter().any(|(v, _, _)| *v == loc.view) {
+            self.view = loc.view;
+        }
+        let mut sel = Selection { kind: loc.kind, id: loc.id };
+        if let Some(p) = self.project(&self.active)
+            && !selection_valid(p, &sel)
+        {
+            sel = Selection::default();
+        }
+        self.selection = sel;
+        self.source_line = loc.line;
+    }
+    fn record_location(&mut self) {
+        let cur = self.current_location();
+        if self.nav_back.last() != Some(&cur) {
+            self.nav_back.push(cur);
+            if self.nav_back.len() > 80 {
+                self.nav_back.remove(0);
+            }
+        }
+        self.nav_forward.clear();
+    }
+    fn navigate(&mut self, view: String, kind: String, id: String, line: u32) {
+        let target = NavLocation { project: self.active.clone(), view, kind, id, line };
+        if target == self.current_location() {
+            return;
+        }
+        self.record_location();
+        self.apply_location(target);
+    }
+    fn location_label(&self, loc: &NavLocation) -> String {
+        let view_label = VIEWS
+            .iter()
+            .find(|(v, _, _)| *v == loc.view)
+            .map(|(_, l, _)| (*l).to_string())
+            .unwrap_or_else(|| loc.view.clone());
+        if loc.kind.is_empty() {
+            return view_label;
+        }
+        let Some(p) = self.project(&loc.project) else { return view_label };
+        let short = match loc.kind.as_str() {
+            "entity" => p.entities.iter().find(|e| e.id == loc.id).map(|e| e.name.clone()),
+            "field" => loc.id.split_once('#').and_then(|(eid, fname)| {
+                p.entities.iter().find(|e| e.id == eid).map(|e| format!("{}.{}", e.name, fname))
+            }),
+            "bean" => p.beans.iter().find(|b| b.id == loc.id).map(|b| b.name.clone()),
+            "endpoint" => p.endpoints.iter().find(|e| e.id == loc.id).map(|e| format!("{} {}", e.method, e.path)),
+            "table" => p.tables.iter().find(|t| t.id == loc.id).map(|t| t.name.clone()),
+            "column" => loc.id.split_once('#').map(|(tid, cname)| {
+                let tname = p.tables.iter().find(|t| t.id == tid).map(|t| t.name.clone()).unwrap_or(tid.to_string());
+                format!("{tname}.{cname}")
+            }),
+            "flow" => p.flows.iter().find(|f| f.id == loc.id).map(|f| f.name.clone()),
+            "step" => loc.id.rsplit_once('#').and_then(|(fid, sid)| {
+                p.flows
+                    .iter()
+                    .find(|f| f.id == fid)
+                    .and_then(|f| f.steps.iter().find(|s| s.id == sid))
+                    .map(|s| s.label.clone())
+            }),
+            "message" => p.messages.iter().find(|m| m.id == loc.id).map(|m| format!("{} · {}", m.kind, m.channel)),
+            "config" => p.configs.iter().find(|c| c.id == loc.id).map(|c| c.key.clone()),
+            "dependency" => p
+                .dependencies
+                .iter()
+                .find(|d| format!("dep:{}:{}", d.group, d.artifact) == loc.id)
+                .map(|d| d.artifact.clone()),
+            "file" => loc.id.rsplit('/').next().map(|s| s.to_string()),
+            "issue" => p.issues.iter().find(|i| i.id == loc.id).map(|i| i.title.clone()),
+            _ => None,
+        };
+        match short {
+            Some(s) if !s.is_empty() => format!("{view_label} · {s}"),
+            _ => view_label,
+        }
     }
 }
 
@@ -2855,6 +2951,9 @@ impl Javis {
         self.run_project = String::new();
         self.run_status = String::new();
         self.run_log = String::new();
+        self.source_line = 0;
+        self.nav_back.clear();
+        self.nav_forward.clear();
         self.notice = match self.projects.iter().find(|p| p.id == self.active) {
             Some(p) => format!("Reopened {} — {} projects ready", p.name, self.projects.len()),
             None => format!("{} projects ready — pick a project to explore", self.projects.len()),
@@ -2880,24 +2979,56 @@ impl Javis {
         if !VIEWS.iter().any(|(id, _, _)| *id == view) {
             return;
         }
-        self.view = view;
-        self.selection = Selection::default();
+        let cur_view = self.view.clone();
+        self.navigate(view, String::new(), String::new(), 0);
+        if cur_view == self.view {
+            self.source_line = 0;
+        }
     }
 
     pub fn select(&mut self, kind: String, id: String) {
-        self.selection = Selection { kind, id };
+        let view = self.view.clone();
+        self.navigate(view, kind, id, 0);
     }
 
     /// Jump to a view with a specific item selected (used by overview cards & cross-links).
     pub fn focus(&mut self, view: String, kind: String, id: String) {
         if VIEWS.iter().any(|(v, _, _)| *v == view) {
-            self.view = view;
-            self.selection = Selection { kind, id };
+            self.navigate(view, kind, id, 0);
         }
     }
 
     pub fn clear_selection(&mut self) {
-        self.selection = Selection::default();
+        let view = self.view.clone();
+        self.navigate(view, String::new(), String::new(), 0);
+    }
+
+    /// Go back through the navigation history (projects, views, selections and source lines).
+    pub fn back(&mut self) {
+        while let Some(prev) = self.nav_back.pop() {
+            if !prev.project.is_empty() && !self.projects.iter().any(|p| p.id == prev.project) {
+                continue;
+            }
+            let cur = self.current_location();
+            self.nav_forward.push(cur);
+            self.apply_location(prev.clone());
+            self.notice = format!("Back → {}", self.location_label(&prev));
+            return;
+        }
+    }
+
+    /// Go forward through the navigation history.
+    pub fn forward(&mut self) {
+        while let Some(next) = self.nav_forward.pop() {
+            if !next.project.is_empty() && !self.projects.iter().any(|p| p.id == next.project) {
+                continue;
+            }
+            let cur = self.current_location();
+            self.nav_back.push(cur);
+            self.apply_location(next.clone());
+            self.notice = format!("Forward → {}", self.location_label(&next));
+            return;
+        }
     }
 
     pub fn set_search(&mut self, query: String) {
@@ -2906,8 +3037,14 @@ impl Javis {
 
     pub fn set_active(&mut self, id: String) {
         if self.projects.iter().any(|p| p.id == id) {
-            self.active = id;
+            let target =
+                NavLocation { project: id, view: self.view.clone(), kind: String::new(), id: String::new(), line: 0 };
+            if target != self.current_location() {
+                self.record_location();
+                self.apply_location(target);
+            }
             self.selection = Selection::default();
+            self.source_line = 0;
             self.search = String::new();
             // Keep the active run session owned by its project: switching tabs must not lose Stop/log control.
             let name = self.project(&self.active).map(|p| p.name.clone()).unwrap_or_default();
@@ -2965,12 +3102,15 @@ impl Javis {
         } else {
             self.projects.push(project);
         }
-        self.active = canonical;
         if !was_active {
+            self.record_location();
+            self.active = canonical;
             self.view = "overview".into();
             self.selection = Selection::default();
+            self.source_line = 0;
             self.search = String::new();
         } else {
+            self.active = canonical;
             // Refreshing the open project keeps the current aspect view and any selection that still exists.
             let p = self.project(&self.active).cloned().unwrap_or_default();
             if !selection_valid(&p, &self.selection) {
@@ -3012,6 +3152,8 @@ impl Javis {
             "Stop the running project before removing it"
         );
         self.projects.remove(pos);
+        self.nav_back.retain(|l| l.project != project_id);
+        self.nav_forward.retain(|l| l.project != project_id);
         if self.run_project == project_id {
             self.run_project = String::new();
             self.run_status = String::new();
@@ -3020,6 +3162,7 @@ impl Javis {
         if self.active == project_id {
             self.active = self.projects.first().map(|p| p.id.clone()).unwrap_or_default();
             self.selection = Selection::default();
+            self.source_line = 0;
         }
         self.notice = "Removed project from workspace".into();
         Ok(())
@@ -4003,14 +4146,17 @@ impl Javis {
             proj.flows.iter().find(|f| f.id == want || f.id.ends_with(&endpoint_id)).map(|f| f.id.clone())
         });
         let Some(id) = found else { reject!("No flow found for this endpoint") };
-        self.view = "flows".into();
-        self.selection = Selection { kind: "flow".into(), id };
+        self.navigate("flows".into(), "flow".into(), id, 0);
         Ok(())
     }
 
     pub fn open_source(&mut self, path: String) {
-        self.view = "source".into();
-        self.selection = Selection { kind: "file".into(), id: path };
+        self.navigate("source".into(), "file".into(), path, 0);
+    }
+
+    /// Open a source file in the code viewer, highlighting and scrolling to `line` (1-based).
+    pub fn open_source_at(&mut self, path: String, line: u32) {
+        self.navigate("source".into(), "file".into(), path, line);
     }
 
     pub fn jump_issue(&mut self, issue_id: String) {
@@ -4027,8 +4173,7 @@ impl Javis {
             "config" => "config",
             _ => "overview",
         };
-        self.view = view.into();
-        self.selection = Selection { kind, id };
+        self.navigate(view.into(), kind, id, 0);
     }
 
     // ------------------------------------------------------------------ run + monitor (local projects only)
@@ -4855,6 +5000,131 @@ mod tests {
         ui.click("open-project");
         assert_eq!(ui.value("project-path-input"), "", "closing resets the draft path");
         ui.click("cancel-open");
+    }
+
+    #[test]
+    fn navigation_history_tracks_projects_views_selections_and_source_lines() {
+        let (_t, h) = seeded();
+        let p1 = h.state().active.clone();
+        let project = h.state().projects.iter().find(|p| p.id == p1).unwrap().clone();
+        let entity = project.entities.first().expect("entity").clone();
+        h.focus("entities".into(), "entity".into(), entity.id.clone()).unwrap();
+        assert_eq!(h.state().view, "entities");
+        assert_eq!(h.state().selection.kind, "entity");
+        h.open_source_at(entity.file.clone(), entity.line.max(3)).unwrap();
+        assert_eq!(h.state().view, "source");
+        assert_eq!(h.state().selection.kind, "file");
+        assert_eq!(h.state().selection.id, entity.file);
+        assert_eq!(h.state().source_line, entity.line.max(3));
+        h.back().unwrap();
+        assert_eq!(h.state().view, "entities");
+        assert_eq!(h.state().selection.id, entity.id);
+        assert_eq!(h.state().source_line, 0);
+        h.back().unwrap();
+        assert_eq!(h.state().view, "overview");
+        assert_eq!(h.state().selection.kind, "");
+        h.forward().unwrap();
+        assert_eq!(h.state().view, "entities");
+        assert_eq!(h.state().selection.id, entity.id);
+        h.forward().unwrap();
+        assert_eq!(h.state().view, "source");
+        assert_eq!(h.state().selection.id, entity.file);
+        assert_eq!(h.state().source_line, entity.line.max(3));
+        // Project switches are part of history too.
+        let p2 = h.state().projects.iter().find(|p| p.id != p1).unwrap().id.clone();
+        h.set_active(p2.clone()).unwrap();
+        assert_eq!(h.state().active, p2);
+        h.back().unwrap();
+        assert_eq!(h.state().active, p1);
+        assert_eq!(h.state().view, "source");
+        assert_eq!(h.state().selection.id, entity.file);
+        assert_eq!(h.state().source_line, entity.line.max(3));
+    }
+
+    #[test]
+    fn ui_search_palette_jumps_and_source_link_opens_at_line() {
+        let mut ui = TestUi::new(App);
+        ui.until_contains("projects-panel", "Core Banking Ledger");
+        ui.click("nav-overview");
+        ui.until_contains("doc-area", "Core Banking Ledger");
+        assert!(ui.disabled("nav-back"));
+        ui.press("window", "mod+k");
+        ui.set_value("global-search", "/api/accounts");
+        ui.until_contains("search-results", "/api/accounts");
+        assert!(ui.present("search-hit-0"));
+        ui.press("global-search", "Enter");
+        ui.settle();
+        let state = HANDLE.read_untracked().state();
+        assert_eq!(state.view, "endpoints", "search jump opens the endpoint view");
+        assert_eq!(state.selection.kind, "endpoint");
+        assert!(state.search.is_empty(), "palette closes after jump");
+        ui.until_contains("doc-area", "AccountController.list()");
+        assert!(!ui.disabled("nav-back"));
+        ui.click("nav-back");
+        ui.settle();
+        let state = HANDLE.read_untracked().state();
+        assert_eq!(state.view, "overview");
+        assert!(ui.disabled("nav-back"));
+        assert!(!ui.disabled("nav-forward"));
+        ui.click("nav-forward");
+        ui.settle();
+        assert_eq!(HANDLE.read_untracked().state().view, "endpoints");
+
+        // Entity inspector source link jumps to the entity's line in source view.
+        ui.click("nav-entities");
+        ui.until_contains("entities-canvas", "Customer");
+        ui.click("entity-Customer");
+        ui.until_contains("inspector", "ENTITY");
+        ui.click("source-link");
+        ui.settle();
+        let state = HANDLE.read_untracked().state();
+        assert_eq!(state.view, "source");
+        assert_eq!(state.selection.kind, "file");
+        let line = state.source_line;
+        assert!(line > 0, "source link carries the entity source line");
+        ui.until_contains("doc-area", "class Customer");
+        ui.settle();
+        assert!(ui.present(&format!("source-line-{line}")), "target source line is rendered");
+        // Step through an endpoint flow from the flow header.
+        ui.click("nav-endpoints");
+        ui.until_contains("doc-area", "AccountController.list()");
+        ui.click("flow-btn-AccountController-list");
+        ui.settle();
+        assert_eq!(HANDLE.read_untracked().state().selection.kind, "flow");
+        assert!(ui.disabled("flow-prev-step"));
+        ui.click("flow-next-step");
+        ui.settle();
+        let state = HANDLE.read_untracked().state();
+        assert_eq!(state.selection.kind, "step");
+        assert!(state.selection.id.contains('#'));
+        assert!(ui.disabled("flow-prev-step"), "first step has no previous step");
+        ui.click("flow-next-step");
+        ui.settle();
+        assert!(!ui.disabled("flow-prev-step"), "second step can step back");
+        ui.click("flow-prev-step");
+        ui.settle();
+        let state = HANDLE.read_untracked().state();
+        assert_eq!(state.selection.kind, "step");
+        assert!(ui.disabled("flow-prev-step"));
+
+        // Entity relations navigate to the related entity; double-click opens source.
+        ui.click("nav-entities");
+        ui.until_contains("entities-canvas", "Customer");
+        ui.click("entity-Customer");
+        ui.until_contains("inspector", "Relations");
+        ui.click("relation-Customer-accounts");
+        ui.settle();
+        let state = HANDLE.read_untracked().state();
+        assert_eq!(state.selection.kind, "entity");
+        assert_eq!(state.selection.id, "entity:Account");
+        ui.until_contains("inspector", "Account");
+        ui.dblclick("entity-Customer");
+        ui.settle();
+        let state = HANDLE.read_untracked().state();
+        assert_eq!(state.view, "source");
+        assert_eq!(state.selection.kind, "file");
+        assert!(state.selection.id.ends_with("Customer.java"));
+        assert!(state.source_line > 0);
     }
 
     #[test]

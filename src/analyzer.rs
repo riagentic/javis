@@ -355,6 +355,7 @@ fn parse_annotations(b: &[u8], mut i: usize) -> (Vec<Ann>, usize) {
 struct PField {
     name: String,
     ty: String,
+    line: u32,
     anns: Vec<Ann>,
     static_field: bool,
     transient_field: bool,
@@ -494,7 +495,7 @@ fn find_top_char(b: &[u8], target: u8) -> Option<usize> {
     None
 }
 
-fn parse_fields(decl: &[u8], anns: &[Ann], static_field: bool, transient_field: bool) -> Vec<PField> {
+fn parse_fields(decl: &[u8], anns: &[Ann], static_field: bool, transient_field: bool, line: u32) -> Vec<PField> {
     let text = String::from_utf8_lossy(decl).into_owned();
     let text = strip_leading_modifiers(text.trim()).trim().to_string();
     if text.is_empty() || text.contains(" class ") || text.starts_with("class ") {
@@ -515,7 +516,7 @@ fn parse_fields(decl: &[u8], anns: &[Ann], static_field: bool, transient_field: 
     if name.is_empty() || ty.is_empty() || name.contains('(') {
         return out;
     }
-    out.push(PField { name, ty: ty.clone(), anns: anns.to_vec(), static_field, transient_field });
+    out.push(PField { name, ty: ty.clone(), line, anns: anns.to_vec(), static_field, transient_field });
     for extra in parts.iter().skip(1) {
         let extra = extra.trim();
         let head = match find_top_eq_str(extra) {
@@ -527,6 +528,7 @@ fn parse_fields(decl: &[u8], anns: &[Ann], static_field: bool, transient_field: 
             out.push(PField {
                 name: n.to_string(),
                 ty: ty.clone(),
+                line,
                 anns: anns.to_vec(),
                 static_field,
                 transient_field,
@@ -676,18 +678,24 @@ fn parse_members(body: &[u8], base_offset: usize, src: &str) -> (Vec<PField>, Ve
             let Some(close) = find_matching(body, end_idx, b'{', b'}') else { break };
             if find_top_char(decl, b'(').is_some() {
                 let inner_body = String::from_utf8_lossy(&body[end_idx + 1..close]).into_owned();
-                if let Some(m) = parse_method(decl, &anns, &inner_body, base_offset + end_idx, src) {
+                if let Some(m) = parse_method(decl, &anns, &inner_body, base_offset + start, src) {
                     methods.push(m);
                 }
             }
             i = close + 1;
         } else {
             if find_top_char(decl, b'(').is_some() && find_top_eq_str(&String::from_utf8_lossy(decl)).is_none() {
-                if let Some(m) = parse_method(decl, &anns, "", base_offset + end_idx, src) {
+                if let Some(m) = parse_method(decl, &anns, "", base_offset + start, src) {
                     methods.push(m);
                 }
             } else {
-                fields.extend(parse_fields(decl, &anns, static_field, transient_field));
+                fields.extend(parse_fields(
+                    decl,
+                    &anns,
+                    static_field,
+                    transient_field,
+                    line_of(src, base_offset + start),
+                ));
             }
             i = end_idx + 1;
         }
@@ -2685,6 +2693,7 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
             fields.push(Field {
                 name: f.name.clone(),
                 ty: f.ty.clone(),
+                line: f.line,
                 column,
                 is_id,
                 generated,
@@ -3063,6 +3072,7 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
                 bean: bean_name.clone(),
                 detail: "Message-driven bean".into(),
                 file: t.file.clone(),
+                line: t.line,
             });
         }
         // class-level @KafkaListener / @RabbitListener (rare)
@@ -3096,6 +3106,7 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
                         bean: bean_name.clone(),
                         detail: format!("{} listener", kind),
                         file: t.file.clone(),
+                        line: m.line,
                     });
                 }
             }
@@ -3143,6 +3154,7 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
                     bean: bean_name.clone(),
                     detail,
                     file: t.file.clone(),
+                    line: m.line,
                 });
             }
         }
@@ -4527,5 +4539,58 @@ CREATE TABLE "orders" (
         assert!(!col("unique").unique, "quoted keyword column must not be unique: {:?}", col("unique"));
         assert!(col("references").fk.is_empty(), "quoted keyword column must not be a FK: {:?}", col("references"));
         assert_eq!(col("first name").ty, "VARCHAR(20)");
+    }
+
+    #[test]
+    fn tracks_field_method_and_message_source_lines() {
+        let entity_src = r#"
+package demo;
+import jakarta.persistence.*;
+@Entity
+public class LineEntity {
+    @Id
+    private Long id;
+    @Column(name = "label")
+    private String label;
+}
+"#;
+        let controller_src = r#"
+package demo;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping("/lines")
+public class LineController {
+    @GetMapping("/list")
+    public String
+        list() { return "ok"; }
+}
+"#;
+        let consumer_src = r#"
+package demo;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.stereotype.Component;
+@Component
+public class LineConsumer {
+    @KafkaListener(topics = "lines.topic")
+    public void on(String body) {}
+}
+"#;
+        let files = vec![
+            file("src/main/java/demo/LineEntity.java", entity_src),
+            file("src/main/java/demo/LineController.java", controller_src),
+            file("src/main/java/demo/LineConsumer.java", consumer_src),
+        ];
+        let p = analyze_project("lines".into(), "Lines".into(), "/tmp/lines".into(), "disk".into(), files);
+        let line_of =
+            |src: &str, needle: &str| -> u32 { src.lines().position(|l| l.contains(needle)).expect(needle) as u32 + 1 };
+        let e = p.entities.iter().find(|e| e.name == "LineEntity").expect("entity");
+        let id = e.fields.iter().find(|f| f.name == "id").expect("id field");
+        assert_eq!(id.line, line_of(entity_src, "private Long id"), "{id:?}");
+        let label = e.fields.iter().find(|f| f.name == "label").expect("label field");
+        assert_eq!(label.line, line_of(entity_src, "private String label"), "{label:?}");
+        let ep = p.endpoints.iter().find(|e| e.handler == "list").expect("endpoint");
+        assert_eq!(ep.line, line_of(controller_src, "public String"), "{ep:?}");
+        let msg = p.messages.iter().find(|m| m.channel == "lines.topic").expect("listener message");
+        assert_eq!(msg.line, line_of(consumer_src, "public void on"), "{msg:?}");
     }
 }
