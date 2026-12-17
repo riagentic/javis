@@ -154,7 +154,7 @@ fn ProjectsPanel(open_dialog: Signal<bool>) -> View {
                 }
             }
             div { class: "pane-foot",
-                button { class: "ghost-btn", "data-t": "restore-examples", disabled: projects.with(|ps| ps.iter().filter(|p| p.source == "builtin").count()) >= 7, onclick: move |_| act!(restore_examples()), "Restore built-in examples" }
+                button { class: "ghost-btn", "data-t": "restore-examples", onclick: move |_| act!(restore_examples()), "Restore built-in examples" }
             }
         }
     }

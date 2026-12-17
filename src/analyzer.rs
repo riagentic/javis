@@ -30,6 +30,20 @@ fn skip_ws_semis(b: &[u8], mut i: usize) -> usize {
 
 fn skip_literal(b: &[u8], i: usize) -> usize {
     let q = b[i];
+    if q == b'"' && i + 2 < b.len() && b[i + 1] == b'"' && b[i + 2] == b'"' {
+        let mut j = i + 3;
+        while j + 2 < b.len() {
+            if b[j] == b'\\' {
+                j = (j + 2).min(b.len());
+                continue;
+            }
+            if b[j] == b'"' && b[j + 1] == b'"' && b[j + 2] == b'"' {
+                return j + 3;
+            }
+            j += 1;
+        }
+        return b.len();
+    }
     let mut j = i + 1;
     while j < b.len() {
         if b[j] == b'\\' {
@@ -176,10 +190,12 @@ fn snake_case(name: &str) -> String {
 
 fn simple_type(ty: &str) -> String {
     let t = ty.trim();
+    let varargs = t.ends_with("...");
+    let t = t.trim_end_matches("...").trim();
     let t = t.split('<').next().unwrap_or(t).trim();
     let t = t.trim_end_matches("[]").trim();
     let t = t.rsplit('.').next().unwrap_or(t);
-    t.to_string()
+    if varargs { format!("{t}...") } else { t.to_string() }
 }
 
 fn generic_arg(ty: &str) -> String {
@@ -260,25 +276,13 @@ impl Ann {
     }
     fn values(&self, key: &str) -> Vec<String> {
         let Some(v) = self.arg(key) else { return Vec::new() };
-        if v.contains('{') {
-            let mut out = Vec::new();
-            let mut in_str = false;
-            let mut cur = String::new();
-            for ch in v.chars() {
-                if ch == '"' {
-                    if in_str {
-                        out.push(std::mem::take(&mut cur));
-                    }
-                    in_str = !in_str;
-                } else if in_str {
-                    cur.push(ch);
-                }
-            }
-            out
+        let v = v.trim();
+        if v.starts_with('{') {
+            quoted_strings(v)
         } else if v.is_empty() {
             Vec::new()
         } else {
-            vec![unquote(&v)]
+            vec![unquote(v)]
         }
     }
 }
@@ -304,11 +308,21 @@ fn top_level_eq(s: &str) -> Option<usize> {
     None
 }
 
+/// Whether `b[i] == b'@'` starts an annotation type declaration (`@interface Foo`).
+fn at_annotation_type_decl(b: &[u8], i: usize) -> bool {
+    if i >= b.len() || b[i] != b'@' {
+        return false;
+    }
+    let j = skip_ws(b, i + 1);
+    let (word, _) = read_ident(b, j);
+    word == "interface"
+}
+
 fn parse_annotations(b: &[u8], mut i: usize) -> (Vec<Ann>, usize) {
     let mut out = Vec::new();
     loop {
         i = skip_ws(b, i);
-        if i >= b.len() || b[i] != b'@' {
+        if i >= b.len() || b[i] != b'@' || at_annotation_type_decl(b, i) {
             break;
         }
         i += 1;
@@ -394,8 +408,9 @@ fn parse_param(raw: &str) -> Option<(String, String)> {
             i = ni;
             continue;
         }
-        cleaned.push(b[i] as char);
-        i += 1;
+        let ch = raw[i..].chars().next()?;
+        cleaned.push(ch);
+        i += ch.len_utf8();
     }
     let cleaned = strip_leading_modifiers(cleaned.trim()).trim().to_string();
     if cleaned.is_empty() {
@@ -403,10 +418,11 @@ fn parse_param(raw: &str) -> Option<(String, String)> {
     }
     if let Some(dots) = cleaned.rfind("...") {
         let before = cleaned[..dots].trim();
-        let name_start = before.rfind(|c: char| c.is_whitespace()).map(|p| p + 1).unwrap_or(0);
-        let ty = format!("{}...", before[..name_start].trim());
-        let name = before[name_start..].trim().to_string();
-        return Some((ty, name));
+        let after = cleaned[dots + 3..].trim();
+        if before.is_empty() || after.is_empty() {
+            return None;
+        }
+        return Some((format!("{before}..."), after.trim_end_matches("[]").to_string()));
     }
     let name_start = cleaned.rfind(|c: char| c.is_whitespace()).map(|p| p + 1).unwrap_or(0);
     let name = cleaned[name_start..].trim().to_string();
@@ -421,9 +437,13 @@ fn parse_method(decl: &[u8], anns: &[Ann], body: &str, base_offset: usize, src: 
     let paren = find_top_char(decl, b'(')?;
     let before = String::from_utf8_lossy(&decl[..paren]).into_owned();
     let before = strip_leading_modifiers(before.trim()).trim().to_string();
-    // drop leading generic method type parameters `<T>`
+    // drop leading generic method type parameters `<T extends Comparable<T>>`
     let before = if before.starts_with('<') {
-        if let Some(gt) = before.find('>') { before[gt + 1..].trim().to_string() } else { before }
+        if let Some(gt) = find_matching(before.as_bytes(), 0, b'<', b'>') {
+            before[gt + 1..].trim().to_string()
+        } else {
+            before
+        }
     } else {
         before
     };
@@ -480,12 +500,15 @@ fn parse_fields(decl: &[u8], anns: &[Ann], static_field: bool, transient_field: 
     if text.is_empty() || text.contains(" class ") || text.starts_with("class ") {
         return Vec::new();
     }
-    // strip initializer at top-level '='
-    let head = if let Some(eq) = find_top_eq_str(&text) { text[..eq].trim().to_string() } else { text };
-    let parts = split_top(&head, ',');
+    // Split declarators first so `String a = "x", b = "y";` keeps every field.
+    let parts = split_top(&text, ',');
     let mut out = Vec::new();
     let Some(first) = parts.first() else { return out };
-    let ft = first.trim();
+    let first = first.trim();
+    let ft = match find_top_eq_str(first) {
+        Some(eq) => first[..eq].trim(),
+        None => first,
+    };
     let Some(last_space) = ft.rfind(|c: char| c.is_whitespace()) else { return out };
     let name = ft[last_space + 1..].trim().trim_end_matches("[]").to_string();
     let ty = ft[..last_space].trim().to_string();
@@ -494,9 +517,20 @@ fn parse_fields(decl: &[u8], anns: &[Ann], static_field: bool, transient_field: 
     }
     out.push(PField { name, ty: ty.clone(), anns: anns.to_vec(), static_field, transient_field });
     for extra in parts.iter().skip(1) {
-        let n = extra.trim().trim_end_matches("[]").to_string();
-        if !n.is_empty() && !n.contains('(') {
-            out.push(PField { name: n, ty: ty.clone(), anns: anns.to_vec(), static_field, transient_field });
+        let extra = extra.trim();
+        let head = match find_top_eq_str(extra) {
+            Some(eq) => extra[..eq].trim(),
+            None => extra,
+        };
+        let n = head.trim_end_matches("[]").trim();
+        if !n.is_empty() && !n.contains('(') && !n.chars().any(char::is_whitespace) {
+            out.push(PField {
+                name: n.to_string(),
+                ty: ty.clone(),
+                anns: anns.to_vec(),
+                static_field,
+                transient_field,
+            });
         }
     }
     out
@@ -683,6 +717,37 @@ fn parse_java(path: &str, raw: &str) -> ParsedFile {
             break;
         }
         if b[i] == b'@' {
+            if at_annotation_type_decl(b, i) {
+                // Skip the annotation type declaration (header and body) so its members are not
+                // parsed as top-level tokens and later classes in the file stay reachable.
+                let kw_end = skip_ws(b, i + 1);
+                let (_, kwi) = read_ident(b, kw_end);
+                let after_kw = skip_ws(b, kwi);
+                let (name, ni) = read_ident(b, after_kw);
+                let mut h = ni;
+                let mut open = None;
+                while h < b.len() {
+                    if b[h] == b'{' {
+                        open = Some(h);
+                        break;
+                    }
+                    if b[h] == b';' {
+                        break;
+                    }
+                    h += 1;
+                }
+                pending.clear();
+                if let Some(o) = open
+                    && let Some(close) = find_matching(b, o, b'{', b'}')
+                {
+                    i = close + 1;
+                } else if name.is_empty() {
+                    i = (i + 1).min(b.len());
+                } else {
+                    i = ni;
+                }
+                continue;
+            }
             let (anns, ni) = parse_annotations(b, i);
             if !anns.is_empty() {
                 pending.extend(anns);
@@ -823,6 +888,7 @@ fn dep_category(group: &str, artifact: &str) -> String {
     } else if a.contains("web")
         || a.contains("jakarta.ws.rs")
         || a.contains("jakartaee")
+        || a.contains("javaee")
         || a.contains("servlet")
         || a.contains("rest")
     {
@@ -836,18 +902,83 @@ fn dep_category(group: &str, artifact: &str) -> String {
     }
 }
 
+fn strip_xml_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        if let Some(end) = after.find("-->") {
+            rest = &after[end + 3..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_xml_block(content: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(content.len());
+    let mut rest = content;
+    while let Some(start) = rest.find(&open) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + open.len()..];
+        if let Some(end) = after.find(&close) {
+            rest = &after[end + close.len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn parse_pom(content: &str) -> BuildInfo {
+    let cleaned = strip_xml_comments(content);
+    let content = cleaned.as_str();
     let mut info = BuildInfo { build_tool: "Maven".into(), ..Default::default() };
-    info.group_id = xml_tag(content, "groupId");
-    info.artifact_id = xml_tag(content, "artifactId");
-    let pkg = xml_tag(content, "packaging");
-    info.packaging = if pkg.is_empty() { "jar".into() } else { pkg };
-    info.java_version = {
-        let v = xml_tag(content, "java.version");
-        if v.is_empty() { xml_tag(content, "maven.compiler.release") } else { v }
-    };
     let parent_block =
         content.find("<parent>").and_then(|s| content[s..].find("</parent>").map(|e| &content[s..s + e]));
+    let parent_group = parent_block.map(|p| xml_tag(p, "groupId")).unwrap_or_default();
+    let mut own = strip_xml_block(content, "parent");
+    for nested in [
+        "dependencies",
+        "dependencyManagement",
+        "build",
+        "profiles",
+        "reporting",
+        "distributionManagement",
+        "properties",
+        "repositories",
+        "pluginRepositories",
+        "scm",
+        "licenses",
+        "developers",
+        "contributors",
+        "organization",
+        "modules",
+    ] {
+        own = strip_xml_block(&own, nested);
+    }
+    let own_group = xml_tag(&own, "groupId");
+    info.group_id = if own_group.is_empty() { parent_group } else { own_group };
+    info.artifact_id = xml_tag(&own, "artifactId");
+    let pkg = xml_tag(&own, "packaging");
+    info.packaging = if pkg.is_empty() { "jar".into() } else { pkg };
+    info.java_version = {
+        let mut v = xml_tag(content, "java.version");
+        for key in ["maven.compiler.release", "maven.compiler.source", "maven.compiler.target"] {
+            if v.is_empty() {
+                v = xml_tag(content, key);
+            }
+        }
+        v
+    };
     if let Some(parent) = parent_block {
         let pg = xml_tag(parent, "groupId");
         let pv = xml_tag(parent, "version");
@@ -869,6 +1000,13 @@ fn parse_pom(content: &str) -> BuildInfo {
         }
         let v = xml_tag(block, "version");
         let scope = xml_tag(block, "scope");
+        if (info.framework.is_empty() || info.framework_version.is_empty())
+            && (g.contains("springframework.boot") || g.contains("spring-boot"))
+            && !v.is_empty()
+        {
+            info.framework = "Spring Boot".into();
+            info.framework_version = v.clone();
+        }
         info.dependencies.push(Dependency {
             category: dep_category(&g, &a),
             group: g.clone(),
@@ -880,22 +1018,105 @@ fn parse_pom(content: &str) -> BuildInfo {
     info
 }
 
+fn normalize_java_version(raw: &str) -> String {
+    let t = raw.trim().trim_start_matches(['\'', '"']).trim();
+    for prefix in ["1.", "1_"] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                return digits;
+            }
+        }
+    }
+    let digits: String = t.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+    digits.trim_end_matches('.').to_string()
+}
+
+/// Quoted value after a Groovy/Kotlin map key like `group: 'com.acme'` or `group = "com.acme"`.
+fn gradle_quoted_after(line: &str, key: &str) -> String {
+    let b = line.as_bytes();
+    let kb = key.as_bytes();
+    let mut i = 0usize;
+    while i + kb.len() <= b.len() {
+        if &b[i..i + kb.len()] == kb
+            && (i == 0 || !is_ident(b[i - 1]))
+            && (i + kb.len() >= b.len() || !is_ident(b[i + kb.len()]))
+        {
+            let mut j = i + kb.len();
+            while j < b.len() && (b[j] as char).is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < b.len() && (b[j] == b':' || b[j] == b'=') {
+                j += 1;
+                while j < b.len() && (b[j] as char).is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < b.len() && (b[j] == b'"' || b[j] == b'\'') {
+                    let q = b[j] as char;
+                    let start = j + 1;
+                    if let Some(end) = line[start..].find(q) {
+                        return line[start..start + end].to_string();
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    String::new()
+}
+
 fn parse_gradle(content: &str) -> BuildInfo {
+    let cleaned = strip_comments(content);
     let mut info = BuildInfo { build_tool: "Gradle".into(), packaging: "jar".into(), ..Default::default() };
-    for line in content.lines() {
+    for line in cleaned.lines() {
         let t = line.trim();
         if t.contains("org.springframework.boot") && t.contains("version") {
             info.framework = "Spring Boot".into();
-            if let Some(q) = t.find('\'')
-                && let Some(q2) = t[q + 1..].find('\'')
-            {
-                info.framework_version = t[q + 1..q + 1 + q2].to_string();
+            if let Some(vpos) = t.find("version") {
+                let after = &t[vpos + "version".len()..];
+                if let Some(qpos) = after.find(['\'', '"']) {
+                    let q = after.as_bytes()[qpos] as char;
+                    if let Some(end) = after[qpos + 1..].find(q) {
+                        info.framework_version = after[qpos + 1..qpos + 1 + end].to_string();
+                    }
+                }
             }
         }
-        if t.contains("languageVersion") || t.contains("sourceCompatibility") {
-            let digits: String = t.chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits.len() >= 2 {
+        if t.contains("languageVersion") || t.contains("sourceCompatibility") || t.contains("targetCompatibility") {
+            let rhs = if let Some(pos) = t.find("of(") {
+                &t[pos + 3..]
+            } else if let Some(pos) = t.find("VERSION_") {
+                &t[pos + "VERSION_".len()..]
+            } else if let Some(pos) = t.find('=') {
+                &t[pos + 1..]
+            } else {
+                ""
+            };
+            let digits = normalize_java_version(rhs);
+            if !digits.is_empty() {
                 info.java_version = digits;
+            }
+        }
+        if t.contains("group") && t.contains("name") {
+            let g = gradle_quoted_after(t, "group");
+            let a = gradle_quoted_after(t, "name");
+            if !g.is_empty() && !a.is_empty() {
+                let v = gradle_quoted_after(t, "version");
+                let scope = if t.starts_with("testImplementation") {
+                    "test".into()
+                } else if t.starts_with("runtimeOnly") {
+                    "runtime".into()
+                } else {
+                    String::new()
+                };
+                info.dependencies.push(Dependency {
+                    category: dep_category(&g, &a),
+                    group: g,
+                    artifact: a,
+                    version: v,
+                    scope,
+                });
+                continue;
             }
         }
         let Some(q) = t.find(['\'', '"']) else { continue };
@@ -930,13 +1151,18 @@ fn parse_gradle(content: &str) -> BuildInfo {
 
 fn config_category(key: &str) -> String {
     let k = key.to_lowercase();
-    if k.contains("datasource") || k.contains("jdbc") || k.contains("jta-data-source") || k.contains("jndi") {
+    if k.contains("datasource")
+        || k.contains("jdbc")
+        || k.contains("jta-data-source")
+        || k.contains("jndi")
+        || k.contains("connection.url")
+    {
         "datasource".into()
     } else if k.contains("kafka") || k.contains("rabbit") || k.contains("amqp") || k.contains("jms") {
         "messaging".into()
     } else if k.contains("jpa") || k.contains("hibernate") || k.contains("persistence") || k.contains("ddl-auto") {
         "jpa".into()
-    } else if k.contains("server.") || k.contains("management") {
+    } else if k.contains("server.") || k.contains("http.port") || k.contains("management") {
         "server".into()
     } else if k.contains("security") || k.contains("password") || k.contains("secret") {
         "security".into()
@@ -959,18 +1185,106 @@ fn push_config(out: &mut Vec<ConfigItem>, file: &str, key: &str, value: &str) {
     });
 }
 
+/// Byte spans `(key_end, value_start)` of a `.properties` line (no leading whitespace):
+/// the key ends at the first unescaped `=`, `:` or whitespace; an optional separator and
+/// surrounding whitespace are skipped to find the value. A key-only line yields `(len, len)`.
+pub(crate) fn properties_split(line: &str) -> Option<(usize, usize)> {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    let mut key_end = None;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\\' {
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        if c == b'=' || c == b':' || c.is_ascii_whitespace() {
+            key_end = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let key_end = key_end.unwrap_or(b.len());
+    if line[..key_end].trim().is_empty() {
+        return None;
+    }
+    let mut j = key_end;
+    while j < b.len() && b[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j < b.len() && (b[j] == b'=' || b[j] == b':') {
+        j += 1;
+    }
+    while j < b.len() && b[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    Some((key_end, j))
+}
+
 fn parse_properties(file: &str, content: &str, out: &mut Vec<ConfigItem>) {
     for line in content.lines() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') || t.starts_with('!') {
             continue;
         }
-        if let Some(pos) = t.find('=').or_else(|| t.find(':')) {
-            let k = t[..pos].trim();
-            let v = t[pos + 1..].trim();
+        if let Some((ke, vs)) = properties_split(t) {
+            let k = t[..ke].trim();
+            let v = t[vs..].trim();
             push_config(out, file, k, v);
         }
     }
+}
+
+/// Byte offset of a YAML mapping colon (end of line or followed by whitespace), outside quotes.
+fn yaml_mapping_colon(line: &str) -> Option<usize> {
+    let b = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' && q == b'"' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = Some(c);
+        } else if c == b':' && (i + 1 == b.len() || b[i + 1].is_ascii_whitespace()) {
+            return Some(i);
+        } else if c == b'#' && (i == 0 || b[i - 1].is_ascii_whitespace()) {
+            break;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Trim a trailing YAML `# comment` that is outside quotes.
+fn strip_yaml_comment(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' && q == b'"' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = Some(c);
+        } else if c == b'#' && (i == 0 || b[i - 1].is_ascii_whitespace()) {
+            return s[..i].trim_end();
+        }
+        i += 1;
+    }
+    s.trim_end()
 }
 
 fn parse_yaml(file: &str, content: &str, out: &mut Vec<ConfigItem>) {
@@ -981,9 +1295,9 @@ fn parse_yaml(file: &str, content: &str, out: &mut Vec<ConfigItem>) {
             continue;
         }
         let indent = line.len() - line.trim_start().len();
-        let Some(colon) = trimmed.find(':') else { continue };
+        let Some(colon) = yaml_mapping_colon(trimmed) else { continue };
         let key = trimmed[..colon].trim().trim_matches('"').trim_matches('\'');
-        let value = trimmed[colon + 1..].trim();
+        let value = strip_yaml_comment(trimmed[colon + 1..].trim());
         while let Some((ind, _)) = stack.last() {
             if *ind >= indent {
                 stack.pop();
@@ -1005,32 +1319,73 @@ fn parse_yaml(file: &str, content: &str, out: &mut Vec<ConfigItem>) {
     }
 }
 
+fn xml_attr_value(tag: &str, attr: &str) -> Option<String> {
+    let b = tag.as_bytes();
+    let ab = attr.as_bytes();
+    let name_char = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b':' | b'.');
+    let mut i = 0usize;
+    while i + ab.len() <= b.len() {
+        let after = i + ab.len();
+        if &b[i..after] == ab && (i == 0 || !name_char(b[i - 1])) && (after == b.len() || !name_char(b[after])) {
+            let mut j = after;
+            while j < b.len() && (b[j] as char).is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'=' {
+                j += 1;
+                while j < b.len() && (b[j] as char).is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < b.len() && (b[j] == b'"' || b[j] == b'\'') {
+                    let q = b[j] as char;
+                    let start = j + 1;
+                    if let Some(end) = tag[start..].find(q) {
+                        return Some(tag[start..start + end].to_string());
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Offset of the `>` closing the XML tag starting at `start`, skipping quoted values.
+fn xml_tag_end(s: &str, start: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = start;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' || c == b'\'' {
+            i += 1;
+            while i < b.len() && b[i] != c {
+                i += 1;
+            }
+            if i < b.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'>' {
+            return Some(i - start);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn parse_persistence_xml(file: &str, content: &str, out: &mut Vec<ConfigItem>) {
-    // <property name="..." value="..."/>
-    let mut rest = content;
-    while let Some(s) = rest.find("<property") {
-        rest = &rest[s + 9..];
-        let Some(e) = rest.find('>') else { break };
-        let tag = &rest[..e];
-        rest = &rest[e + 1..];
-        let mut name = String::new();
-        let mut value = String::new();
-        let mut r2 = tag;
-        while let Some(n) = r2.find("name=\"") {
-            r2 = &r2[n + 6..];
-            if let Some(q) = r2.find('"') {
-                name = r2[..q].to_string();
-                r2 = &r2[q + 1..];
-            }
-        }
-        let mut r3 = tag;
-        while let Some(n) = r3.find("value=\"") {
-            r3 = &r3[n + 7..];
-            if let Some(q) = r3.find('"') {
-                value = r3[..q].to_string();
-                r3 = &r3[q + 1..];
-            }
-        }
+    let cleaned = strip_xml_comments(content);
+    let content = cleaned.as_str();
+    // <property name="..." value="..."/> (attributes may be in either order, spaced or single-quoted)
+    let mut search = 0usize;
+    while let Some(rel) = content[search..].find("<property") {
+        let start = search + rel;
+        let Some(gt_rel) = xml_tag_end(content, start) else { break };
+        let tag = &content[start + 9..start + gt_rel];
+        search = start + gt_rel + 1;
+        let name = xml_attr_value(tag, "name").unwrap_or_default();
+        let value = xml_attr_value(tag, "value").unwrap_or_default();
         if !name.is_empty() {
             push_config(out, file, &name, &value);
         }
@@ -1043,36 +1398,59 @@ fn parse_persistence_xml(file: &str, content: &str, out: &mut Vec<ConfigItem>) {
     }
 }
 
-fn detect_database(configs: &[ConfigItem]) -> (String, String) {
+pub(crate) fn detect_database(configs: &[ConfigItem]) -> (String, String) {
     let mut url = String::new();
+    let mut jndi = String::new();
+    let mut dialect = String::new();
+    let mut url_label: Option<String> = None;
+    let mut jndi_label: Option<String> = None;
+    let mut dialect_label: Option<String> = None;
+    let mut other_label: Option<String> = None;
+    let mut other_value = String::new();
     for c in configs {
-        let k = c.key.to_lowercase();
-        let v = c.value.to_lowercase();
-        if (k.contains("url") || k.contains("jndi") || k.contains("datasource") || k.contains("dialect"))
-            && c.category == "datasource"
-        {
-            if (k.contains("url") || k.contains("jndi")) && url.is_empty() {
-                url = c.value.clone();
-            }
-            if let Some(label) = db_label(&v) {
-                return (label, url);
-            }
-        }
-        if k.contains("hibernate.dialect")
-            && let Some(label) = db_label(&v)
-        {
+        let k = c.key.to_ascii_lowercase();
+        let v = c.value.to_ascii_lowercase();
+        let label = db_label(&v);
+        if c.category == "datasource" && k.contains("url") {
             if url.is_empty() {
                 url = c.value.clone();
             }
-            return (label, url);
+            if url_label.is_none() {
+                url_label = label.clone();
+            }
+        } else if c.category == "datasource" && k.contains("jndi") {
+            if jndi.is_empty() {
+                jndi = c.value.clone();
+            }
+            if jndi_label.is_none() {
+                jndi_label = label.clone();
+            }
+        } else if (c.category == "datasource" && (k.contains("dialect") || k.contains("database-platform")))
+            || k.contains("hibernate.dialect")
+        {
+            if dialect.is_empty() {
+                dialect = c.value.clone();
+            }
+            if dialect_label.is_none() {
+                dialect_label = label.clone();
+            }
+        }
+        if label.is_some() && other_label.is_none() {
+            other_label = label;
+            other_value = c.value.clone();
         }
     }
-    for c in configs {
-        if let Some(label) = db_label(&c.value.to_lowercase()) {
-            return (label, c.value.clone());
-        }
-    }
-    (String::new(), url)
+    let label = url_label.or(jndi_label).or(dialect_label).or(other_label).unwrap_or_default();
+    let chosen = if !url.is_empty() {
+        url
+    } else if !jndi.is_empty() {
+        jndi
+    } else if !dialect.is_empty() {
+        dialect
+    } else {
+        other_value
+    };
+    (label, chosen)
 }
 
 fn db_label(v: &str) -> Option<String> {
@@ -1095,99 +1473,481 @@ fn db_label(v: &str) -> Option<String> {
 
 // ------------------------------------------------------------------ SQL schema
 
+/// Replace SQL comments with spaces, preserving byte positions and newlines so keyword offsets stay valid.
+fn strip_sql_comments(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\'' {
+            i = skip_literal(b, i);
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'`' || b[i] == b'[' {
+            let close = if b[i] == b'[' { b']' } else { b[i] };
+            i += 1;
+            while i < b.len() {
+                if b[i] == close {
+                    if close != b']' && i + 1 < b.len() && b[i + 1] == close {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'-' && i + 1 < b.len() && b[i + 1] == b'-' {
+            while i < b.len() && b[i] != b'\n' {
+                out[i] = b' ';
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            out[i] = b' ';
+            out[i + 1] = b' ';
+            i += 2;
+            while i < b.len() {
+                if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    i += 2;
+                    break;
+                }
+                if b[i] != b'\n' {
+                    out[i] = b' ';
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// End offset of the `table` keyword of `CREATE [GLOBAL|LOCAL] [TEMPORARY|TEMP] TABLE`,
+/// with arbitrary whitespace between keywords and outside SQL string literals.
+fn find_sql_create_table(lower: &str, mut i: usize) -> Option<usize> {
+    let b = lower.as_bytes();
+    let word_at = |pos: usize, w: &str| -> bool {
+        let wb = w.as_bytes();
+        pos + wb.len() <= b.len()
+            && &b[pos..pos + wb.len()] == wb
+            && (pos == 0 || !is_ident(b[pos - 1]))
+            && (pos + wb.len() >= b.len() || !is_ident(b[pos + wb.len()]))
+    };
+    while i < b.len() {
+        if b[i] == b'\'' {
+            i = skip_literal(b, i);
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'`' || b[i] == b'[' {
+            let close = if b[i] == b'[' { b']' } else { b[i] };
+            i += 1;
+            while i < b.len() {
+                if b[i] == close {
+                    if close != b']' && i + 1 < b.len() && b[i + 1] == close {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if word_at(i, "create") {
+            let mut j = i + "create".len();
+            loop {
+                while j < b.len() && (b[j] as char).is_ascii_whitespace() {
+                    j += 1;
+                }
+                let mut matched = false;
+                for kw in ["global", "local", "temporary", "temp"] {
+                    if word_at(j, kw) {
+                        j += kw.len();
+                        matched = true;
+                        break;
+                    }
+                }
+                if !matched {
+                    break;
+                }
+            }
+            if word_at(j, "table") {
+                return Some(j + "table".len());
+            }
+        }
+        let ch = lower[i..].chars().next()?;
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// ASCII-lowercase SQL text with comments already stripped and string literal bytes replaced
+/// by spaces, preserving byte offsets so slices can be taken from the original text.
+fn sql_code_lower(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\'' {
+            out[i] = b' ';
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    out[i] = b' ';
+                    if i + 1 < b.len() {
+                        out[i + 1] = b' ';
+                    }
+                    i += 2;
+                    continue;
+                }
+                let ch = b[i];
+                out[i] = b' ';
+                i += 1;
+                if ch == b'\'' {
+                    if i < b.len() && b[i] == b'\'' {
+                        out[i] = b' ';
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        if b[i] == b'"' || b[i] == b'`' || b[i] == b'[' {
+            let close = if b[i] == b'[' { b']' } else { b[i] };
+            out[i] = b' ';
+            i += 1;
+            while i < b.len() {
+                let ch = b[i];
+                if ch != b'\n' {
+                    out[i] = b' ';
+                }
+                i += 1;
+                if ch == close {
+                    if close != b']' && i < b.len() && b[i] == close {
+                        if b[i] != b'\n' {
+                            out[i] = b' ';
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        if b[i].is_ascii_uppercase() {
+            out[i] = b[i].to_ascii_lowercase();
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Leaf identifier of a possibly schema-qualified / quoted SQL name.
+fn sql_ident_leaf(raw: &str) -> String {
+    let t = raw.trim().trim_end_matches(';').trim();
+    let leaf = t.rsplit('.').next().unwrap_or(t).trim();
+    leaf.trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']').to_string()
+}
+
+/// First SQL name token at the start of `s` (ignoring leading whitespace), quote-aware.
+fn sql_lead_name(s: &str) -> &str {
+    let t = s.trim_start();
+    let b = t.as_bytes();
+    if b.is_empty() {
+        return "";
+    }
+    if b[0] == b'"' || b[0] == b'`' || b[0] == b'[' {
+        let close = if b[0] == b'[' { b']' } else { b[0] };
+        let mut j = 1usize;
+        while j < b.len() {
+            if b[j] == close {
+                if close != b']' && j + 1 < b.len() && b[j + 1] == close {
+                    j += 2;
+                    continue;
+                }
+                return &t[..j + 1];
+            }
+            j += 1;
+        }
+        return t;
+    }
+    let end = b.iter().position(|c| c.is_ascii_whitespace() || *c == b'(').unwrap_or(b.len());
+    &t[..end]
+}
+
+fn sql_keyword_spans(s: &str) -> Vec<(usize, usize, String)> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        if is_ident(b[i]) {
+            let start = i;
+            while i < b.len() && is_ident(b[i]) {
+                i += 1;
+            }
+            out.push((start, i, s[start..i].to_ascii_lowercase()));
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn find_sql_phrase(s: &str, phrase: &str) -> Option<usize> {
+    let words: Vec<String> = phrase.split_whitespace().map(|w| w.to_ascii_lowercase()).collect();
+    if words.is_empty() {
+        return None;
+    }
+    let spans = sql_keyword_spans(s);
+    if spans.len() < words.len() {
+        return None;
+    }
+    for w in spans.windows(words.len()) {
+        if w.iter().zip(words.iter()).all(|((_, _, got), want)| got == want) {
+            return Some(w[0].0);
+        }
+    }
+    None
+}
+
+/// Whether `next` continues a multi-word SQL type that starts with `words`.
+fn sql_type_word_continues(words: &[String], next: &str) -> bool {
+    if words.is_empty() {
+        return true;
+    }
+    let first = words[0].as_str();
+    match (words.len(), first) {
+        (1, "double") => next == "precision",
+        (2, "double") if words[1] == "precision" => matches!(next, "unsigned" | "signed"),
+        (1, "character") => matches!(next, "varying" | "large"),
+        (2, "character") if words[1] == "large" => next == "object",
+        (1, "char") | (1, "bit") | (1, "binary") => next == "varying" || (first == "binary" && next == "large"),
+        (2, "binary") if words[1] == "large" => next == "object",
+        (1, "national") => matches!(next, "character" | "char" | "varchar"),
+        (2, "national") if matches!(words[1].as_str(), "character" | "char") => {
+            matches!(next, "varying" | "large")
+        }
+        (3, "national") if words[2] == "large" => next == "object",
+        (1, "long") => matches!(next, "varchar" | "varbinary"),
+        (1, "timestamp") | (1, "time") => matches!(next, "with" | "without"),
+        (2, "timestamp") | (2, "time") if matches!(words[1].as_str(), "with" | "without") => next == "time",
+        (3, "timestamp") | (3, "time") if words[2] == "time" => next == "zone",
+        (1, "interval") => matches!(next, "year" | "month" | "day" | "hour" | "minute" | "second"),
+        (_, "interval") if words.len() < 4 => {
+            matches!(next, "year" | "month" | "day" | "hour" | "minute" | "second" | "to")
+        }
+        (
+            1,
+            "int" | "integer" | "bigint" | "smallint" | "tinyint" | "mediumint" | "decimal" | "numeric" | "float"
+            | "real",
+        ) => matches!(next, "unsigned" | "signed" | "zerofill"),
+        _ => false,
+    }
+}
+
+fn sql_column_type_after(rest: &str) -> String {
+    let b = rest.as_bytes();
+    let mut i = 0usize;
+    let mut end = 0usize;
+    let mut words: Vec<String> = Vec::new();
+    while i < b.len() {
+        let ch = b[i];
+        if ch.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if ch == b'(' {
+            let mut depth = 0i32;
+            while i < b.len() {
+                if b[i] == b'(' {
+                    depth += 1;
+                } else if b[i] == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            end = i;
+            continue;
+        }
+        if !(ch.is_ascii_alphanumeric() || ch == b'_') {
+            break;
+        }
+        let start = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            i += 1;
+        }
+        let word = rest[start..i].to_ascii_lowercase();
+        if !sql_type_word_continues(&words, &word) {
+            break;
+        }
+        words.push(word);
+        end = i;
+    }
+    rest[..end].trim().to_string()
+}
+
 fn parse_sql_schema(content: &str) -> Vec<Table> {
-    let lower = content.to_lowercase();
+    let src = strip_sql_comments(content);
+    let lower = src.to_ascii_lowercase();
     let mut out = Vec::new();
     let mut search_from = 0usize;
-    while let Some(rel) = lower[search_from..].find("create table") {
-        let pos = search_from + rel;
-        let after = pos + "create table".len();
-        let rest = &content[after..];
+    while let Some(after) = find_sql_create_table(&lower, search_from) {
+        let rest = &src[after..];
         let close = match rest.find('(') {
             Some(c) => c,
             None => break,
         };
-        let name = rest[..close]
-            .trim()
-            .trim_start_matches("if not exists")
-            .split_whitespace()
-            .last()
-            .unwrap_or("")
-            .trim_matches('"')
-            .trim_matches('`')
-            .to_string();
+        let name = sql_ident_leaf(rest[..close].split_whitespace().last().unwrap_or(""));
         let Some(close_paren_rel) = find_matching(rest.as_bytes(), close, b'(', b')') else { break };
         let body = &rest[close + 1..close_paren_rel];
         let mut cols: Vec<TableColumn> = Vec::new();
         let mut table_pk: Vec<String> = Vec::new();
+        let mut table_unique: Vec<String> = Vec::new();
         let mut fks: Vec<(String, String)> = Vec::new();
         for part in split_top(body, ',') {
             let p = part.trim();
             if p.is_empty() {
                 continue;
             }
-            let pl = p.to_lowercase();
-            let first_word = pl.split_whitespace().next().unwrap_or("");
-            if first_word == "primary" && pl.contains("key") {
-                if let Some(o) = p.find('(')
-                    && let Some(c) = p.find(')')
+            let pl = sql_code_lower(p);
+            let mut body_p = p;
+            let mut constraint_owned: Option<String> = None;
+            // Named table constraints (`CONSTRAINT name ...`) behave like their bare forms.
+            if let Some(after) = pl.strip_prefix("constraint")
+                && after.chars().next().is_some_and(char::is_whitespace)
+                && let Some(raw_after) = body_p.trim_start().get("constraint".len()..)
+            {
+                let name_rest = raw_after.trim_start();
+                let rb = name_rest.as_bytes();
+                let name_end = if !rb.is_empty() && (rb[0] == b'"' || rb[0] == b'`' || rb[0] == b'[') {
+                    let close = if rb[0] == b'[' { b']' } else { rb[0] };
+                    let mut j = 1usize;
+                    while j < rb.len() {
+                        if rb[j] == close {
+                            if close != b']' && j + 1 < rb.len() && rb[j + 1] == close {
+                                j += 2;
+                                continue;
+                            }
+                            j += 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    j
+                } else {
+                    name_rest.find(char::is_whitespace).unwrap_or(name_rest.len())
+                };
+                body_p = name_rest[name_end..].trim_start();
+                constraint_owned = Some(sql_code_lower(body_p));
+            }
+            let code = constraint_owned.as_deref().unwrap_or(pl.as_str());
+            let first_word = code.split_whitespace().next().unwrap_or("");
+            if first_word == "primary" && find_sql_phrase(code, "primary key").is_some() {
+                if let Some(o) = body_p.find('(')
+                    && let Some(c) = find_matching(body_p.as_bytes(), o, b'(', b')')
                 {
-                    for col in p[o + 1..c].split(',') {
-                        table_pk.push(col.trim().trim_matches('"').to_string());
+                    for col in split_top(&body_p[o + 1..c], ',') {
+                        table_pk.push(sql_ident_leaf(&col));
                     }
                 }
                 continue;
             }
-            if first_word == "foreign" && pl.contains("key") {
-                if let (Some(o), Some(r)) = (p.find('('), pl.find("references"))
-                    && let Some(c) = p[o + 1..].find(')')
+            if first_word == "foreign" && find_sql_phrase(code, "foreign key").is_some() {
+                if let (Some(o), Some(r)) = (body_p.find('('), find_sql_phrase(code, "references"))
+                    && let Some(c) = find_matching(body_p.as_bytes(), o, b'(', b')')
                 {
-                    let col = p[o + 1..o + 1 + c].split(',').next().unwrap_or("").trim().to_string();
-                    let target = p[r + "references".len()..]
-                        .trim()
-                        .split(|ch: char| ch.is_whitespace() || ch == '(')
-                        .next()
-                        .unwrap_or("")
-                        .trim_matches('"')
-                        .to_string();
-                    fks.push((col, target));
+                    let col =
+                        sql_ident_leaf(split_top(&body_p[o + 1..c], ',').first().map(String::as_str).unwrap_or(""));
+                    let target = sql_lead_name(&body_p[r + "references".len()..]);
+                    fks.push((col, sql_ident_leaf(target)));
                 }
                 continue;
             }
-            if first_word == "unique"
-                || first_word == "constraint"
-                || first_word == "key"
-                || first_word == "index"
-                || first_word == "check"
-            {
+            if first_word == "unique" {
+                if let Some(o) = body_p.find('(')
+                    && let Some(c) = find_matching(body_p.as_bytes(), o, b'(', b')')
+                {
+                    for col in split_top(&body_p[o + 1..c], ',') {
+                        table_unique.push(sql_ident_leaf(&col));
+                    }
+                }
                 continue;
             }
-            let mut tokens = p.split_whitespace();
-            let Some(col_name) = tokens.next() else { continue };
-            let col_name = col_name.trim_matches('"').trim_matches('`').to_string();
-            let ty = tokens.next().unwrap_or("").to_string();
-            let pk = pl.contains("primary key");
-            let unique = pl.contains("unique");
-            let nullable = !pl.contains("not null") && !pk;
+            if matches!(first_word, "key" | "index" | "check") {
+                continue;
+            }
+            let lead = body_p.len() - body_p.trim_start().len();
+            let after_lead = &body_p[lead..];
+            let ab = after_lead.as_bytes();
+            let col_end_rel = if !ab.is_empty() && (ab[0] == b'"' || ab[0] == b'`' || ab[0] == b'[') {
+                let close = if ab[0] == b'[' { b']' } else { ab[0] };
+                let mut j = 1usize;
+                while j < ab.len() {
+                    if ab[j] == close {
+                        if close != b']' && j + 1 < ab.len() && ab[j + 1] == close {
+                            j += 2;
+                            continue;
+                        }
+                        j += 1;
+                        break;
+                    }
+                    j += 1;
+                }
+                j
+            } else {
+                after_lead.find(char::is_whitespace).unwrap_or(after_lead.len())
+            };
+            if col_end_rel >= after_lead.len() {
+                let col_name = sql_ident_leaf(after_lead);
+                if !col_name.is_empty() {
+                    cols.push(TableColumn {
+                        name: col_name,
+                        ty: String::new(),
+                        pk: false,
+                        fk: String::new(),
+                        nullable: true,
+                        unique: false,
+                    });
+                }
+                continue;
+            }
+            let col_name = sql_ident_leaf(&after_lead[..col_end_rel]);
+            let ty = sql_column_type_after(after_lead[col_end_rel..].trim_start());
+            let pk = find_sql_phrase(code, "primary key").is_some();
+            let unique = find_sql_phrase(code, "unique").is_some();
+            let nullable = find_sql_phrase(code, "not null").is_none() && !pk;
             let mut fk = String::new();
-            if let Some(rpos) = pl.find("references") {
-                fk = p[rpos + "references".len()..]
-                    .trim()
-                    .split(|ch: char| ch.is_whitespace() || ch == '(')
-                    .next()
-                    .unwrap_or("")
-                    .trim_matches('"')
-                    .to_string();
+            if let Some(rpos) = find_sql_phrase(code, "references") {
+                let target = sql_lead_name(&body_p[rpos + "references".len()..]);
+                fk = sql_ident_leaf(target);
             }
             cols.push(TableColumn { name: col_name, ty, pk, fk, nullable, unique });
         }
         for col in &mut cols {
-            if table_pk.iter().any(|k| k == &col.name) {
+            if table_pk.iter().any(|k| k.eq_ignore_ascii_case(&col.name)) {
                 col.pk = true;
                 col.nullable = false;
             }
+            if table_unique.iter().any(|k| k.eq_ignore_ascii_case(&col.name)) {
+                col.unique = true;
+            }
             for (fc, target) in &fks {
-                if fc == &col.name {
+                if fc.eq_ignore_ascii_case(&col.name) {
                     col.fk = target.clone();
                 }
             }
@@ -1200,7 +1960,7 @@ fn parse_sql_schema(content: &str) -> Vec<Table> {
             source: "SQL".into(),
         });
         // advance past this statement
-        search_from = (after + close_paren_rel + 1).min(content.len());
+        search_from = (after + close_paren_rel + 1).min(src.len());
         if search_from == 0 {
             break;
         }
@@ -1285,7 +2045,7 @@ fn find_calls(body: &str) -> Vec<(String, String, usize)> {
             i = skip_literal(b, i);
             continue;
         }
-        if is_ident(b[i]) && (b[i] as char).is_ascii_alphabetic() || b[i] == b'_' {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' || b[i] == b'$' {
             if i > 0 && (is_ident(b[i - 1]) || b[i - 1] == b'.') {
                 i += 1;
                 continue;
@@ -1294,10 +2054,23 @@ fn find_calls(body: &str) -> Vec<(String, String, usize)> {
             let dot = skip_ws(b, after_recv);
             if dot < b.len() && b[dot] == b'.' {
                 let after_dot = skip_ws(b, dot + 1);
-                let (method, after_method) = read_ident(b, after_dot);
-                let paren = skip_ws(b, after_method);
-                if !method.is_empty() && paren < b.len() && b[paren] == b'(' {
-                    out.push((recv, method, i));
+                let (first, after_first) = read_ident(b, after_dot);
+                let next = skip_ws(b, after_first);
+                if !first.is_empty() {
+                    if next < b.len() && b[next] == b'(' {
+                        // this.helper(...) has no field receiver; plain receiver.method(...)
+                        if recv != "this" {
+                            out.push((recv, first, i));
+                        }
+                    } else if recv == "this" && next < b.len() && b[next] == b'.' {
+                        // this.field.method(...)
+                        let after2 = skip_ws(b, next + 1);
+                        let (method, after_method) = read_ident(b, after2);
+                        let paren = skip_ws(b, after_method);
+                        if !method.is_empty() && paren < b.len() && b[paren] == b'(' {
+                            out.push((first, method, i));
+                        }
+                    }
                 }
             }
             i = after_recv.max(i + 1);
@@ -1316,6 +2089,158 @@ fn call_args(body: &str, receiver_pos: usize) -> String {
     } else {
         String::new()
     }
+}
+
+/// Replace string/char literal bytes with spaces, preserving length and newlines, so call
+/// scanning never matches `.send(` text inside a literal.
+fn mask_java_literals(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'"' || b[i] == b'\'' {
+            let end = skip_literal(b, i);
+            for byte in out.iter_mut().take(end).skip(i) {
+                if *byte != b'\n' {
+                    *byte = b' ';
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DetectedSend {
+    pos: usize,
+    kind: &'static str,
+    channel: String,
+    routing: String,
+}
+
+/// Start of the receiver chain expression ending at `before.len()`, used to recognise
+/// chained sends like `context.createProducer().send(...)`.
+fn receiver_chain_start(before: &str) -> usize {
+    let b = before.as_bytes();
+    let mut i = b.len();
+    let mut depth = 0i32;
+    while i > 0 {
+        let c = b[i - 1];
+        match c {
+            b')' => {
+                depth += 1;
+                i -= 1;
+            }
+            b'(' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+                i -= 1;
+            }
+            _ if depth > 0 => i -= 1,
+            b';' | b'{' | b'}' | b'=' | b',' | b':' | b'?' | b'&' | b'|' | b'+' | b'-' | b'*' | b'/' | b'!' | b'<'
+            | b'>' | b'\n' => break,
+            _ => i -= 1,
+        }
+    }
+    i
+}
+
+/// Message-producing calls in a method body, in source order. Recognises Kafka `send`,
+/// RabbitMQ `convertAndSend` and JMS `send`/`convertAndSend` on JMS-typed or producer
+/// receivers (including chained `context.createProducer().send(...)`), skipping Kafka
+/// and RabbitMQ receivers in the JMS pass and arbitrary fluent `.send(...)` chains.
+fn detect_message_sends(body: &str, field_type: &dyn Fn(&str) -> String, jms_queue: &str) -> Vec<DetectedSend> {
+    let mut out = Vec::new();
+    for (recv, method, pos) in find_calls(body) {
+        let recv_lower = recv.to_ascii_lowercase();
+        let recv_ty = field_type(&recv).to_ascii_lowercase();
+        let is_kafka = recv_lower.contains("kafka") || recv_ty.contains("kafka");
+        let is_rabbit = recv_lower.contains("rabbit") || recv_ty.contains("rabbit");
+        if method == "send" && is_kafka {
+            let args = call_args(body, pos);
+            if let Some(ch) = quoted_strings(&args).first() {
+                out.push(DetectedSend { pos, kind: "Kafka", channel: ch.clone(), routing: String::new() });
+            }
+        } else if method == "convertAndSend" && is_rabbit {
+            let args = call_args(body, pos);
+            let ss = quoted_strings(&args);
+            if let Some(ch) = ss.first() {
+                out.push(DetectedSend {
+                    pos,
+                    kind: "RabbitMQ",
+                    channel: ch.clone(),
+                    routing: ss.get(1).cloned().unwrap_or_default(),
+                });
+            }
+        }
+    }
+    let scan = mask_java_literals(body);
+    for needle in [".send(", ".convertAndSend("] {
+        let mut search = 0usize;
+        while let Some(rel) = scan[search..].find(needle) {
+            let pos = search + rel;
+            search = pos + needle.len();
+            let before = scan[..pos].trim_end();
+            let recv_start = before
+                .char_indices()
+                .rev()
+                .find(|(_, c)| !(c.is_alphanumeric() || matches!(c, '_' | '$')))
+                .map(|(i, c)| i + c.len_utf8())
+                .unwrap_or(0);
+            let recv = &before[recv_start..];
+            let recv_lower = recv.to_ascii_lowercase();
+            let recv_ty = field_type(recv).to_ascii_lowercase();
+            if recv_lower.contains("kafka")
+                || recv_ty.contains("kafka")
+                || recv_lower.contains("rabbit")
+                || recv_ty.contains("rabbit")
+            {
+                continue;
+            }
+            let chained = recv.is_empty() || before.ends_with(')');
+            if chained {
+                let start = receiver_chain_start(before);
+                let chain = before[start..].to_ascii_lowercase();
+                if !(chain.contains("jms") || chain.contains("producer")) {
+                    continue;
+                }
+            } else {
+                let jms_recv = recv_lower.contains("jms")
+                    || recv_lower.contains("producer")
+                    || recv_ty.contains("jms")
+                    || recv_ty.contains("messagesender")
+                    || recv_ty.contains("queuesender")
+                    || recv_ty.contains("topicsender");
+                if !jms_recv {
+                    continue;
+                }
+            }
+            let paren = pos + needle.len() - 1;
+            let args = if let Some(close) = find_matching(body.as_bytes(), paren, b'(', b')') {
+                body[paren + 1..close].to_string()
+            } else {
+                String::new()
+            };
+            let ss = quoted_strings(&args);
+            let ch = if !jms_queue.is_empty() {
+                jms_queue.to_string()
+            } else if let Some(first) = ss.first() {
+                first.clone()
+            } else {
+                String::new()
+            };
+            if !ch.is_empty() {
+                out.push(DetectedSend { pos, kind: "JMS", channel: ch, routing: String::new() });
+            }
+        }
+    }
+    out.sort_by_key(|s| s.pos);
+    out
 }
 
 // ------------------------------------------------------------------ main analyzer
@@ -1351,6 +2276,33 @@ fn flow_push_step(
     });
 }
 
+fn flow_push_message(steps: &mut Vec<FlowStep>, counter: &mut usize, send: &DetectedSend, file: &str, line: u32) {
+    match send.kind {
+        "Kafka" => {
+            flow_push_step(
+                steps,
+                counter,
+                "message",
+                &format!("Kafka → {}", send.channel),
+                "publish event",
+                file,
+                line,
+            );
+        }
+        "RabbitMQ" => {
+            let detail = if send.routing.is_empty() {
+                "publish exchange".to_string()
+            } else {
+                format!("exchange · routing key {}", send.routing)
+            };
+            flow_push_step(steps, counter, "message", &format!("RabbitMQ → {}", send.channel), &detail, file, line);
+        }
+        _ => {
+            flow_push_step(steps, counter, "message", &format!("JMS → {}", send.channel), "send message", file, line);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn expand_calls(
     bean: &str,
@@ -1375,44 +2327,37 @@ fn expand_calls(
     let body = m.body.as_str();
     let ft = field_types.get(bean);
     let mut local_visited: HashSet<String> = HashSet::new();
+    let jms_queue = t
+        .fields
+        .iter()
+        .find_map(|f| {
+            f.ann("Resource").and_then(|r| r.arg("lookup")).filter(|v| v.contains("queue") || v.contains("topic"))
+        })
+        .unwrap_or_default();
+    let ftype = |recv: &str| -> String {
+        ft.and_then(|m| m.get(recv)).map(|s| simple_type(s).to_ascii_lowercase()).unwrap_or_default()
+    };
+    let detected = detect_message_sends(body, &ftype, &jms_queue);
+    let mut next_msg = 0usize;
     for (recv, called, pos) in find_calls(body) {
-        let recv_lower = recv.to_lowercase();
-        let type_name = ft.and_then(|m| m.get(&recv)).cloned().unwrap_or_default();
-        let type_lower = type_name.to_lowercase();
-        if called == "send" && (recv_lower.contains("kafka") || type_lower.contains("kafkatemplate")) {
-            let args = call_args(body, pos);
-            if let Some(ch) = quoted_strings(&args).first() {
-                flow_push_step(
-                    steps,
-                    step_counter,
-                    "message",
-                    &format!("Kafka → {ch}"),
-                    "publish event",
-                    &t.file,
-                    m.line,
-                );
-            }
-            continue;
+        while next_msg < detected.len() && detected[next_msg].pos <= pos {
+            flow_push_message(steps, step_counter, &detected[next_msg], &t.file, m.line);
+            next_msg += 1;
         }
-        if called == "convertAndSend" && (recv_lower.contains("rabbit") || type_lower.contains("rabbittemplate")) {
-            let args = call_args(body, pos);
-            let ss = quoted_strings(&args);
-            if let Some(ch) = ss.first() {
-                let routing = ss.get(1).cloned().unwrap_or_default();
-                let detail = if routing.is_empty() {
-                    "publish exchange".to_string()
-                } else {
-                    format!("exchange · routing key {routing}")
-                };
-                flow_push_step(steps, step_counter, "message", &format!("RabbitMQ → {ch}"), &detail, &t.file, m.line);
-            }
-            continue;
-        }
-        if called == "send" && (recv_lower.contains("producer") || recv_lower.contains("jms")) {
-            let args = call_args(body, pos);
-            let ss = quoted_strings(&args);
-            let ch = ss.first().cloned().unwrap_or_else(|| "JMS queue".into());
-            flow_push_step(steps, step_counter, "message", &format!("JMS → {ch}"), "send message", &t.file, m.line);
+        let recv_lower = recv.to_ascii_lowercase();
+        let type_lower = ftype(&recv);
+        if matches!(called.as_str(), "send" | "convertAndSend")
+            && (recv_lower.contains("kafka")
+                || type_lower.contains("kafka")
+                || recv_lower.contains("rabbit")
+                || type_lower.contains("rabbit")
+                || recv_lower.contains("jms")
+                || type_lower.contains("jms")
+                || recv_lower.contains("producer")
+                || type_lower.contains("messagesender")
+                || type_lower.contains("queuesender")
+                || type_lower.contains("topicsender"))
+        {
             continue;
         }
         let Some(call_type) = ft.and_then(|m| m.get(&recv)).cloned() else { continue };
@@ -1470,6 +2415,40 @@ fn expand_calls(
             );
         }
     }
+    while next_msg < detected.len() {
+        flow_push_message(steps, step_counter, &detected[next_msg], &t.file, m.line);
+        next_msg += 1;
+    }
+}
+
+/// Value of a named `@ActivationConfigProperty` entry in a `@MessageDriven(activationConfig = ...)`.
+fn activation_property(args: &str, wanted: &str) -> Option<String> {
+    let mut search = 0usize;
+    while let Some(rel) = args[search..].find("ActivationConfigProperty") {
+        let after_kw = search + rel + "ActivationConfigProperty".len();
+        let mut p = after_kw;
+        let b = args.as_bytes();
+        while p < b.len() && (b[p] as char).is_ascii_whitespace() {
+            p += 1;
+        }
+        if p < b.len()
+            && b[p] == b'('
+            && let Some(close) = find_matching(b, p, b'(', b')')
+        {
+            let inner = &args[p + 1..close];
+            let ann = Ann { name: String::new(), args: inner.to_string() };
+            if ann.arg("propertyName").as_deref() == Some(wanted)
+                && let Some(value) = ann.arg("propertyValue")
+                && !value.is_empty()
+            {
+                return Some(value);
+            }
+            search = close + 1;
+            continue;
+        }
+        search = after_kw;
+    }
+    None
 }
 
 pub fn analyze_project(id: String, name: String, path: String, source: String, raw_files: Vec<RawFile>) -> Project {
@@ -1561,7 +2540,14 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
         }
     }
     let (database, db_url) = detect_database(&configs);
-    let server_port = configs.iter().find(|c| c.key == "server.port").map(|c| c.value.clone()).unwrap_or_default();
+    let server_port = configs
+        .iter()
+        .find(|c| {
+            let k = c.key.to_ascii_lowercase();
+            k == "server.port" || k == "quarkus.http.port"
+        })
+        .map(|c| c.value.clone())
+        .unwrap_or_default();
     let mut framework = build.framework.clone();
     if framework.is_empty() {
         framework = "Java".into();
@@ -1599,12 +2585,16 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
             || has_ann_any("RestController")
         {
             framework = "Spring Boot".into();
-        } else if build
-            .dependencies
-            .iter()
-            .any(|d| d.group.contains("jakarta.platform") || d.artifact.contains("jakartaee"))
-            || has_import("jakarta.ws.rs")
+        } else if build.dependencies.iter().any(|d| {
+            d.group.contains("jakarta.platform")
+                || d.artifact.contains("jakartaee")
+                || d.artifact.contains("javaee")
+                || d.artifact.contains("j2ee")
+        }) || has_import("jakarta.ws.rs")
             || has_import("jakarta.jms")
+            || has_import("javax.ws.rs")
+            || has_import("javax.jms")
+            || has_import("javax.ejb")
             || has_ann_any("Stateless")
             || has_ann_any("MessageDriven")
             || has_ann_any("ApplicationPath")
@@ -1615,11 +2605,11 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
     let framework_label = if framework == "Spring Boot" && !build.framework_version.is_empty() {
         format!("Spring Boot {}", major_minor(&build.framework_version))
     } else if framework == "Jakarta EE" {
-        if let Some(d) = build
-            .dependencies
-            .iter()
-            .find(|d| d.artifact.contains("jakartaee-api") || d.group.contains("jakarta.platform"))
-        {
+        if let Some(d) = build.dependencies.iter().find(|d| {
+            d.artifact.contains("jakartaee-api")
+                || d.artifact.contains("javaee-api")
+                || d.group.contains("jakarta.platform")
+        }) {
             if d.version.starts_with("11") {
                 "Jakarta EE 11".into()
             } else if !d.version.is_empty() {
@@ -1660,7 +2650,7 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
     let mut entities: Vec<Entity> = Vec::new();
     let mut relations: Vec<Relation> = Vec::new();
     for t in &all_types {
-        if !is_entity_ann(&t.name) && !t.anns.iter().any(|a| is_entity_ann(&a.name)) {
+        if !t.anns.iter().any(|a| is_entity_ann(&a.name)) {
             continue;
         }
         let table =
@@ -1674,12 +2664,23 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
                 continue;
             }
             let col = f.ann("Column");
-            let column =
+            let mut column =
                 col.and_then(|a| a.arg("name")).filter(|s| !s.is_empty()).unwrap_or_else(|| snake_case(&f.name));
+            let mut rel_owns_column = false;
+            if let Some((a, kind)) = f.anns.iter().find_map(|a| relation_kind(&a.name).map(|k| (a, k))) {
+                let mapped_by = a.arg("mappedBy").unwrap_or_default();
+                if kind == "ManyToOne" || (kind == "OneToOne" && mapped_by.is_empty()) {
+                    rel_owns_column = true;
+                    let join_column = f.ann("JoinColumn").and_then(|j| j.arg("name")).unwrap_or_default();
+                    column = if !join_column.is_empty() { join_column } else { format!("{}_id", snake_case(&f.name)) };
+                }
+            }
             let is_id = f.anns.iter().any(|a| a.name == "Id" || a.name == "EmbeddedId");
             let generated = f.anns.iter().any(|a| a.name == "GeneratedValue");
-            let nullable = col.and_then(|a| a.arg("nullable")).map(|v| v != "false").unwrap_or(!is_id);
-            let unique = col.and_then(|a| a.arg("unique")).map(|v| v == "true").unwrap_or(false);
+            // Join-column constraints on owning relations override @Column.
+            let constraint = if rel_owns_column { f.ann("JoinColumn").or(col) } else { col };
+            let nullable = constraint.and_then(|a| a.arg("nullable")).map(|v| v != "false").unwrap_or(!is_id);
+            let unique = constraint.and_then(|a| a.arg("unique")).map(|v| v == "true").unwrap_or(false);
             let length = col.and_then(|a| a.arg("length")).unwrap_or_default();
             fields.push(Field {
                 name: f.name.clone(),
@@ -1706,7 +2707,7 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
                             if kind == "OneToMany" || kind == "ManyToMany" { "LAZY".into() } else { "EAGER".into() }
                         });
                     let cascade = a.arg("cascade").unwrap_or_default();
-                    let owning = mapped_by.is_empty() || mapped_by.is_empty();
+                    let owning = mapped_by.is_empty();
                     relations.push(Relation {
                         id: format!("rel:{}:{}:{}", t.name, f.name, target),
                         kind: kind.to_string(),
@@ -1909,11 +2910,11 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
         }
         // Jakarta repositories using EntityManager: find `<Entity>.class` or `from Entity`
         if repo_entity.is_empty() && layer == "data" {
-            for m in &t.methods {
-                for e in &entity_names {
-                    if m.body.contains(&format!("{e}.class")) || m.body.contains(&format!("from {e} ")) {
-                        repo_entity = e.clone();
-                        break;
+            'methods: for m in &t.methods {
+                for e in &entities {
+                    if m.body.contains(&format!("{}.class", e.name)) || m.body.contains(&format!("from {} ", e.name)) {
+                        repo_entity = e.name.clone();
+                        break 'methods;
                     }
                 }
             }
@@ -1979,7 +2980,9 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
         }
         let spring_rest = t.anns.iter().any(|a| a.name == "RestController" || a.name == "Controller");
         let class_mapping = t.ann("RequestMapping").or_else(|| t.ann("Path"));
-        let prefix = class_mapping.and_then(|a| a.arg("value").or_else(|| a.arg("path"))).unwrap_or_default();
+        let prefix = class_mapping
+            .and_then(|a| a.values("value").into_iter().next().or_else(|| a.values("path").into_iter().next()))
+            .unwrap_or_default();
         let class_secured = t
             .anns
             .iter()
@@ -1996,9 +2999,15 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
                     } else {
                         http.to_string()
                     };
-                    let mut path = a.arg("value").or_else(|| a.arg("path")).unwrap_or_default();
+                    let mut path = a
+                        .values("value")
+                        .into_iter()
+                        .next()
+                        .or_else(|| a.values("path").into_iter().next())
+                        .unwrap_or_default();
                     if path.is_empty()
-                        && let Some(p) = m.anns.iter().find(|x| x.name == "Path").and_then(|x| x.arg("value"))
+                        && let Some(p) =
+                            m.anns.iter().find(|x| x.name == "Path").and_then(|x| x.values("value").into_iter().next())
                     {
                         path = p;
                     }
@@ -2033,8 +3042,10 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
         let bean_name = t.name.clone();
         // @MessageDriven class: destinationLookup
         if let Some(md) = t.ann("MessageDriven") {
-            let mut channel = String::new();
-            if md.args.contains("destinationLookup") {
+            let mut channel = activation_property(&md.args, "destinationLookup")
+                .or_else(|| activation_property(&md.args, "destination"))
+                .unwrap_or_default();
+            if channel.is_empty() && md.args.contains("destinationLookup") {
                 let ss = quoted_strings(&md.args);
                 if let Some(last) = ss.last() {
                     channel = last.clone();
@@ -2099,96 +3110,40 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
                 jms_queue = v;
             }
         }
+        let field_type = |recv: &str| -> String {
+            t.fields
+                .iter()
+                .find(|f| f.name == recv)
+                .map(|f| simple_type(&f.ty).to_ascii_lowercase())
+                .unwrap_or_default()
+        };
         for m in &t.methods {
             if m.body.is_empty() {
                 continue;
             }
-            let body = m.body.as_str();
-            let lower = body.to_lowercase();
-            // KafkaTemplate send
-            if lower.contains("kafkatemplate")
-                || lower.contains("kafkaproducer")
-                || lower.contains("kafkatemplate.send")
-            {
-                for (recv, method, pos) in find_calls(body) {
-                    if method == "send" && (recv.to_lowercase().contains("kafka")) {
-                        let args = call_args(body, pos);
-                        if let Some(ch) = quoted_strings(&args).first() {
-                            messages.push(Message {
-                                id: format!("msg:produce:Kafka:{}:{}.{}:{}", ch, t.name, m.name, pos),
-                                kind: "Kafka".into(),
-                                channel: ch.clone(),
-                                direction: "produce".into(),
-                                handler: m.name.clone(),
-                                bean: bean_name.clone(),
-                                detail: "publish event".into(),
-                                file: t.file.clone(),
-                            });
+            let detects = detect_message_sends(m.body.as_str(), &field_type, &jms_queue);
+            for s in detects {
+                let detail = match s.kind {
+                    "Kafka" => "publish event".to_string(),
+                    "RabbitMQ" => {
+                        if s.routing.is_empty() {
+                            "publish".to_string()
+                        } else {
+                            format!("routing key: {}", s.routing)
                         }
                     }
-                }
-            }
-            if lower.contains("rabbittemplate") || lower.contains("rabbittemplate.convertandsend") {
-                for (recv, method, pos) in find_calls(body) {
-                    if method == "convertAndSend" && recv.to_lowercase().contains("rabbit") {
-                        let args = call_args(body, pos);
-                        let ss = quoted_strings(&args);
-                        if let Some(ch) = ss.first() {
-                            let routing = ss.get(1).cloned().unwrap_or_default();
-                            messages.push(Message {
-                                id: format!("msg:produce:RabbitMQ:{}:{}.{}:{}", ch, t.name, m.name, pos),
-                                kind: "RabbitMQ".into(),
-                                channel: ch.clone(),
-                                direction: "produce".into(),
-                                handler: m.name.clone(),
-                                bean: bean_name.clone(),
-                                detail: if routing.is_empty() {
-                                    "publish".into()
-                                } else {
-                                    format!("routing key: {routing}")
-                                },
-                                file: t.file.clone(),
-                            });
-                        }
-                    }
-                }
-            }
-            if lower.contains("createproducer")
-                || lower.contains("jmstemplate")
-                || lower.contains("jmscontext")
-                || !jms_queue.is_empty()
-            {
-                let mut search = 0usize;
-                while let Some(rel) = body[search..].find(".send(") {
-                    let pos = search + rel;
-                    let paren = pos + ".send".len();
-                    let args = if let Some(close) = find_matching(body.as_bytes(), paren, b'(', b')') {
-                        body[paren + 1..close].to_string()
-                    } else {
-                        String::new()
-                    };
-                    let ss = quoted_strings(&args);
-                    let ch = if !jms_queue.is_empty() {
-                        jms_queue.clone()
-                    } else if let Some(first) = ss.first() {
-                        first.clone()
-                    } else {
-                        String::new()
-                    };
-                    if !ch.is_empty() {
-                        messages.push(Message {
-                            id: format!("msg:produce:JMS:{}:{}.{}:{}", ch, t.name, m.name, pos),
-                            kind: "JMS".into(),
-                            channel: ch.clone(),
-                            direction: "produce".into(),
-                            handler: m.name.clone(),
-                            bean: bean_name.clone(),
-                            detail: "send message".into(),
-                            file: t.file.clone(),
-                        });
-                    }
-                    search = pos + 6;
-                }
+                    _ => "send message".to_string(),
+                };
+                messages.push(Message {
+                    id: format!("msg:produce:{}:{}:{}.{}:{}", s.kind, s.channel, t.name, m.name, s.pos),
+                    kind: s.kind.to_string(),
+                    channel: s.channel.clone(),
+                    direction: "produce".into(),
+                    handler: m.name.clone(),
+                    bean: bean_name.clone(),
+                    detail,
+                    file: t.file.clone(),
+                });
             }
         }
     }
@@ -2389,25 +3344,23 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
             }
         }
     }
-    let mut ep_paths: HashMap<(String, String), Vec<String>> = HashMap::new();
-    let mut ep_targets: HashMap<(String, String), String> = HashMap::new();
+    let mut ep_groups: Vec<((String, String), Vec<String>, String)> = Vec::new();
     for ep in &endpoints {
         let key = (ep.method.clone(), ep.path.clone());
-        ep_paths.entry(key.clone()).or_default().push(format!("{}.{}", ep.controller, ep.handler));
-        ep_targets.entry(key).or_insert_with(|| ep.id.clone());
+        if let Some(g) = ep_groups.iter_mut().find(|(k, _, _)| *k == key) {
+            g.1.push(format!("{}.{}", ep.controller, ep.handler));
+        } else {
+            ep_groups.push((key, vec![format!("{}.{}", ep.controller, ep.handler)], ep.id.clone()));
+        }
     }
-    for ((method, path), handlers) in &ep_paths {
+    for ((method, path), handlers, target) in &ep_groups {
         if handlers.len() > 1 {
-            let target = ep_targets
-                .get(&(method.clone(), path.clone()))
-                .cloned()
-                .unwrap_or_else(|| format!("endpoint:{}:{}", method, path));
             add_issue(
                 "error",
                 "Duplicate endpoint path",
                 &format!("{} {} is mapped by {} handlers: {}", method, path, handlers.len(), handlers.join(", ")),
                 "endpoint",
-                &target,
+                target,
             );
         }
     }
@@ -2923,5 +3876,656 @@ public class Account {
         assert_eq!(tables[0].name, "a");
         assert!(tables[0].columns.iter().any(|c| c.name == "id" && c.pk));
         assert!(tables[0].columns.iter().any(|c| c.name == "b_id" && c.fk == "b"));
+    }
+
+    #[test]
+    fn parses_config_variants_and_keyword_like_table_names() {
+        let mut configs = Vec::new();
+        parse_yaml(
+            "application.yml",
+            "spring: # app\n  datasource:\n    url: jdbc:postgresql://db/shop # primary\n  kafka:\n    bootstrap-servers: localhost:9092\n",
+            &mut configs,
+        );
+        assert!(
+            configs.iter().any(|c| c.key == "spring.datasource.url" && c.value == "jdbc:postgresql://db/shop"),
+            "{:?}",
+            configs.iter().map(|c| (&c.key, &c.value)).collect::<Vec<_>>()
+        );
+        assert!(configs.iter().any(|c| c.key == "spring.kafka.bootstrap-servers" && c.value == "localhost:9092"));
+        let mut props = Vec::new();
+        parse_properties("application.properties", "server.port:9095\nfoo.bar:baz\nqux = a=b\n", &mut props);
+        assert!(props.iter().any(|c| c.key == "server.port" && c.value == "9095"));
+        assert!(props.iter().any(|c| c.key == "foo.bar" && c.value == "baz"));
+        assert!(props.iter().any(|c| c.key == "qux" && c.value == "a=b"));
+        let tables = parse_sql_schema(
+            "CREATE TABLE orders (id BIGINT PRIMARY KEY, total NUMERIC(10,2));\nCREATE TABLE items (id BIGINT, order_id BIGINT REFERENCES orders(id));\nCREATE TABLE if not exists events (id BIGINT);\n",
+        );
+        let names: Vec<&str> = tables.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["orders", "items", "events"], "{names:?}");
+        let commented = parse_sql_schema(
+            "-- résumé: create table ghost (id BIGINT);\n/* create table phantom (id BIGINT); */\nCREATE TABLE audit_note (id BIGINT, note VARCHAR(80) DEFAULT 'create table nope (x INT)');\nCREATE TABLE IF NOT EXISTS public.orders (id BIGINT PRIMARY KEY);\n",
+        );
+        let names: Vec<&str> = commented.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["audit_note", "orders"], "comments/strings skipped: {names:?}");
+    }
+
+    #[test]
+    fn parses_named_sql_constraints_and_unicode_params() {
+        let tables = parse_sql_schema(
+            "CREATE TABLE public.\"account\" (\n  id BIGINT,\n  code VARCHAR(20) DEFAULT 'primary key unique',\n  owner_id BIGINT,\n  CONSTRAINT pk_account PRIMARY KEY (id),\n  CONSTRAINT uq_account_code UNIQUE (code),\n  CONSTRAINT fk_owner FOREIGN KEY (owner_id) REFERENCES public.\"owner\"(id)\n);\n",
+        );
+        assert_eq!(tables.len(), 1);
+        let table = &tables[0];
+        assert_eq!(table.name, "account", "{:?}", table.name);
+        let col = |name: &str| table.columns.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("{name}"));
+        assert!(col("id").pk && !col("id").nullable, "{:?}", col("id"));
+        assert!(col("code").unique && col("code").nullable, "{:?}", col("code"));
+        assert_eq!(col("owner_id").fk, "owner");
+        assert!(!col("owner_id").pk, "literal words must not mark constraints: {:?}", col("owner_id"));
+
+        let files = vec![
+            file(
+                "src/main/java/demo/Endpoint.java",
+                "package demo; import jakarta.ws.rs.*; @Path(\"/x\") public class Endpoint { @GET public String get(@QueryParam(\"q\") String 名前) { return 名前; } }",
+            ),
+            file(
+                "pom.xml",
+                r#"<project><artifactId>p</artifactId><dependencies><dependency><groupId>jakarta.platform</groupId><artifactId>jakarta.jakartaee-api</artifactId><version>11.0.0</version></dependency></dependencies></project>"#,
+            ),
+        ];
+        let p = analyze_project("u".into(), "Unicode".into(), "/tmp/unicode".into(), "disk".into(), files);
+        let ep = p.endpoints.iter().find(|e| e.handler == "get").expect("endpoint");
+        assert_eq!(ep.params, vec!["String 名前"]);
+    }
+
+    #[test]
+    fn owning_relation_fields_expose_join_columns() {
+        let files = vec![
+            file(
+                "pom.xml",
+                r#"<project><artifactId>rel</artifactId><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-data-jpa</artifactId></dependency></dependencies></project>"#,
+            ),
+            file(
+                "src/main/java/demo/Node.java",
+                r#"
+package demo;
+import jakarta.persistence.*;
+@Entity
+public class Node {
+    @Id private Long id;
+    @ManyToOne @JoinColumn(name = "parent_id", nullable = false, unique = true) private Node parent;
+    @OneToOne private Node owner;
+    @OneToOne(mappedBy = "owner") private Node detail;
+    @OneToMany(mappedBy = "parent") private List<Node> children;
+}
+"#,
+            ),
+        ];
+        let p = analyze_project("r".into(), "Rel".into(), "/tmp/rel".into(), "disk".into(), files);
+        let node = p.entities.iter().find(|e| e.name == "Node").expect("entity");
+        let field = |name: &str| node.fields.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(field("parent").column, "parent_id");
+        assert!(!field("parent").nullable && field("parent").unique, "join column constraints: {:?}", field("parent"));
+        assert_eq!(field("owner").column, "owner_id");
+        let rel = |name: &str| {
+            p.relations.iter().find(|r| r.from == "Node" && r.field == name).unwrap_or_else(|| panic!("{name}"))
+        };
+        assert!(rel("parent").owning && rel("owner").owning);
+        assert!(!rel("detail").owning && !rel("children").owning);
+        let table = p.tables.iter().find(|t| t.name == "node").expect("table");
+        let cols: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+        assert!(cols.contains(&"parent_id") && cols.contains(&"owner_id"), "{cols:?}");
+        assert!(!cols.contains(&"detail") && !cols.contains(&"children"), "{cols:?}");
+        let parent_col = table.columns.iter().find(|c| c.name == "parent_id").unwrap();
+        assert!(!parent_col.nullable && parent_col.unique, "{parent_col:?}");
+    }
+
+    #[test]
+    fn parses_build_variants_multi_fields_variadics_and_temp_tables() {
+        let pom = r#"<project>
+  <!-- <groupId>commented</groupId> <dependency><artifactId>ghost</artifactId></dependency> -->
+  <parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.5.0</version></parent>
+  <groupId>com.example</groupId><artifactId>ledger</artifactId>
+  <dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies>
+</project>"#;
+        let java = r#"
+package demo;
+import jakarta.persistence.*;
+@Entity
+public class Ledger {
+    @Id private Long id;
+    private String first = "a", second = "b";
+    private int count = 1, total = 2;
+}
+"#;
+        let ctrl = r#"
+package demo;
+import org.springframework.web.bind.annotation.*;
+@RestController @RequestMapping("/api/ledger")
+public class LedgerController {
+    @GetMapping("/search") public String search(@RequestParam String... tags) { return ""; }
+}
+"#;
+        let sql = "CREATE TEMPORARY TABLE\n  scratch (id BIGINT PRIMARY KEY, note VARCHAR(10));\nCREATE GLOBAL TEMPORARY TABLE IF NOT EXISTS audit_log (id BIGINT);\n";
+        let files = vec![
+            file("pom.xml", pom),
+            file("src/main/java/demo/Ledger.java", java),
+            file("src/main/java/demo/LedgerController.java", ctrl),
+            file("src/main/resources/db/schema.sql", sql),
+            file(
+                "src/main/resources/application.properties",
+                "server.port=8080\nspring.datasource.url=jdbc:postgresql://db/ledger\n",
+            ),
+        ];
+        let p = analyze_project("b".into(), "Build".into(), "/tmp/build".into(), "disk".into(), files);
+        assert_eq!(p.group_id, "com.example");
+        assert_eq!(p.artifact_id, "ledger");
+        assert_eq!(p.framework, "Spring Boot 3.5");
+        let ent = p.entities.iter().find(|e| e.name == "Ledger").unwrap();
+        let names: Vec<&str> = ent.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["id", "first", "second", "count", "total"], "{names:?}");
+        assert_eq!(ent.fields.iter().find(|f| f.name == "second").unwrap().ty, "String");
+        assert_eq!(p.endpoints[0].params, vec!["String... tags"], "{:?}", p.endpoints[0].params);
+        let table_names: Vec<&str> = p.tables.iter().map(|t| t.name.as_str()).collect();
+        assert!(table_names.contains(&"scratch") && table_names.contains(&"audit_log"), "{table_names:?}");
+
+        let gradle = r#"
+plugins {
+    id 'org.springframework.boot' version '3.3.4'
+    id("io.spring.dependency-management") version "1.1.6"
+}
+java {
+    sourceCompatibility = JavaVersion.VERSION_17
+}
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-web'
+}
+"#;
+        let gfiles = vec![
+            file("build.gradle", gradle),
+            file(
+                "src/main/resources/application.properties",
+                "quarkus.http.port=8087\nhibernate.connection.url=jdbc:mysql://db/app\n",
+            ),
+            file("src/main/java/demo/Demo.java", "package demo; public class Demo {}"),
+        ];
+        let g = analyze_project("g".into(), "Gradle".into(), "/tmp/gradle".into(), "disk".into(), gfiles);
+        assert_eq!(g.framework, "Spring Boot 3.3");
+        assert_eq!(g.java_version, "17");
+        assert_eq!(g.server_port, "8087");
+        assert_eq!(g.database, "MySQL");
+        assert_eq!(g.db_url, "jdbc:mysql://db/app");
+        assert!(g.configs.iter().any(|c| c.key == "hibernate.connection.url" && c.category == "datasource"));
+
+        let legacy =
+            "plugins { id 'org.springframework.boot' version '3.2.0' }\njava { sourceCompatibility = '1.8' }\n";
+        let lp = analyze_project(
+            "l".into(),
+            "Legacy".into(),
+            "/x".into(),
+            "disk".into(),
+            vec![file("build.gradle", legacy), file("src/main/java/A.java", "class A {}")],
+        );
+        assert_eq!(lp.framework, "Spring Boot 3.2");
+        assert_eq!(lp.java_version, "8");
+    }
+
+    #[test]
+    fn parses_commented_gradle_direct_maven_and_sql_tokens() {
+        let gradle = r#"
+plugins {
+    // id 'org.springframework.boot' version '3.0.0'
+    /* id 'org.springframework.boot' version '3.1.0' */
+    id 'org.springframework.boot' version '3.4.1'
+}
+dependencies {
+    // implementation 'com.example:ghost:1.0'
+    implementation 'org.springframework.boot:spring-boot-starter-web'
+}
+"#;
+        let g = analyze_project(
+            "g2".into(),
+            "G2".into(),
+            "/tmp/g2".into(),
+            "disk".into(),
+            vec![file("build.gradle", gradle), file("src/main/java/demo/App.java", "package demo; class App {}")],
+        );
+        assert_eq!(g.framework, "Spring Boot 3.4");
+        assert_eq!(g.dependencies.len(), 1, "{:?}", g.dependencies);
+        assert!(g.dependencies.iter().all(|d| d.artifact == "spring-boot-starter-web"), "{:?}", g.dependencies);
+
+        let pom = r#"<project>
+  <parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.5.1</version></parent>
+  <artifactId>orders</artifactId>
+  <properties><maven.compiler.source>17</maven.compiler.source></properties>
+  <dependencies><dependency><groupId>com.acme</groupId><artifactId>lib</artifactId></dependency></dependencies>
+</project>"#;
+        let m = analyze_project(
+            "m2".into(),
+            "M2".into(),
+            "/tmp/m2".into(),
+            "disk".into(),
+            vec![file("pom.xml", pom), file("src/main/java/demo/App.java", "package demo; class App {}")],
+        );
+        assert_eq!(m.group_id, "org.springframework.boot", "fallback to parent groupId");
+        assert_eq!(m.artifact_id, "orders");
+        assert_eq!(m.java_version, "17");
+        assert_eq!(m.framework, "Spring Boot 3.5");
+
+        let tables = parse_sql_schema(
+            "CREATE TABLE sample (\n  id BIGINT,\n  unique_code VARCHAR(20),\n  primary_code VARCHAR(8),\n  amount DECIMAL(10, 2) NOT NULL,\n  ref_id BIGINT REFERENCES sample(id)\n);\n",
+        );
+        let table = &tables[0];
+        let col = |name: &str| table.columns.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("{name}"));
+        assert!(!col("unique_code").unique, "column name must not imply UNIQUE: {:?}", col("unique_code"));
+        assert!(!col("primary_code").pk, "column name must not imply PK: {:?}", col("primary_code"));
+        assert_eq!(col("amount").ty, "DECIMAL(10, 2)", "spaced type args preserved: {:?}", col("amount"));
+        assert!(!col("amount").nullable);
+        assert_eq!(col("ref_id").fk, "sample");
+
+        let mut cfgs = Vec::new();
+        parse_persistence_xml(
+            "META-INF/persistence.xml",
+            "<persistence><persistence-unit><properties><!-- <property name=\"ghost\" value=\"x\"/> --><property value='jdbc:mysql://db/app' name = 'hibernate.connection.url'/></properties></persistence-unit></persistence>",
+            &mut cfgs,
+        );
+        assert!(
+            cfgs.iter().any(|c| c.key == "hibernate.connection.url" && c.value == "jdbc:mysql://db/app"),
+            "{:?}",
+            cfgs.iter().map(|c| (&c.key, &c.value)).collect::<Vec<_>>()
+        );
+        assert!(!cfgs.iter().any(|c| c.key == "ghost"));
+    }
+
+    #[test]
+    fn parses_this_calls_message_destination_and_database_preference() {
+        let files = vec![
+            file(
+                "pom.xml",
+                r#"<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.5.0</version></parent><artifactId>ledger</artifactId><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-data-jpa</artifactId></dependency></dependencies></project>"#,
+            ),
+            file(
+                "src/main/java/demo/Account.java",
+                "package demo; import jakarta.persistence.*; @Entity public class Account { @Id private Long id; private String name; }",
+            ),
+            file("src/main/java/demo/Entity.java", "package demo; public class Entity { private String name; }"),
+            file(
+                "src/main/java/demo/AccountRepository.java",
+                "package demo; import org.springframework.data.jpa.repository.JpaRepository; public interface AccountRepository extends JpaRepository<Account, Long> {}",
+            ),
+            file(
+                "src/main/java/demo/AccountService.java",
+                r#"
+package demo;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.stereotype.Service;
+@Service
+public class AccountService {
+    private final AccountRepository repo;
+    private final KafkaTemplate<String, String> kafkaTemplate;
+    public AccountService(AccountRepository repo, KafkaTemplate<String, String> kafkaTemplate) { this.repo = repo; this.kafkaTemplate = kafkaTemplate; }
+    public Account load(Long id) { return this.repo.findById(id).orElseThrow(); }
+    public void emit() { this.kafkaTemplate.send("ledger.posted", "ok"); }
+}
+"#,
+            ),
+            file(
+                "src/main/java/demo/AccountController.java",
+                r#"
+package demo;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping("/api/accounts")
+public class AccountController {
+    private final AccountService accountService;
+    public AccountController(AccountService accountService) { this.accountService = accountService; }
+    @GetMapping("/{id}")
+    public Account get(@PathVariable Long id) { return this.accountService.load(id); }
+}
+"#,
+            ),
+            file(
+                "src/main/java/demo/ClaimListener.java",
+                r#"
+package demo;
+import jakarta.ejb.*;
+import jakarta.jms.*;
+@MessageDriven(activationConfig = {
+    @ActivationConfigProperty(propertyName = "destinationLookup", propertyValue = "java:/jms/queue/claims"),
+    @ActivationConfigProperty(propertyName = "subscriptionDurability", propertyValue = "Durable")
+})
+public class ClaimListener implements MessageListener {
+    public void onMessage(Message m) {}
+}
+"#,
+            ),
+            file(
+                "src/main/resources/application.properties",
+                "hibernate.dialect=org.hibernate.dialect.PostgreSQLDialect\nspring.datasource.jndi=java:/jdbc/ledger\nspring.datasource.url=jdbc:mysql://db/ledger\n",
+            ),
+        ];
+        let p = analyze_project("this".into(), "This".into(), "/tmp/this".into(), "disk".into(), files);
+        assert!(
+            !p.entities.iter().any(|e| e.name == "Entity"),
+            "unannotated class named Entity is not JPA: {:?}",
+            p.entities.iter().map(|e| &e.name).collect::<Vec<_>>()
+        );
+        let flow = p.flows.iter().find(|f| f.id.contains("AccountController")).expect("controller flow");
+        let labels: Vec<&str> = flow.steps.iter().map(|s| s.label.as_str()).collect();
+        assert!(labels.contains(&"AccountService.load()"), "this.field call traced: {labels:?}");
+        assert!(labels.iter().any(|l| l.starts_with("DB · account")), "repository reached via this.field: {labels:?}");
+        assert!(
+            p.messages.iter().any(|m| m.kind == "Kafka" && m.direction == "produce" && m.channel == "ledger.posted"),
+            "this.kafkaTemplate producer detected: {:?}",
+            p.messages.iter().map(|m| (&m.kind, &m.channel)).collect::<Vec<_>>()
+        );
+        assert!(
+            p.messages
+                .iter()
+                .any(|m| m.kind == "JMS" && m.direction == "consume" && m.channel == "java:/jms/queue/claims"),
+            "destinationLookup channel: {:?}",
+            p.messages.iter().map(|m| (&m.kind, &m.channel)).collect::<Vec<_>>()
+        );
+        assert_eq!(p.database, "MySQL", "URL label wins over preceding dialect");
+        assert_eq!(p.db_url, "jdbc:mysql://db/ledger", "URL preferred over JNDI");
+    }
+
+    #[test]
+    fn parses_text_blocks_gradle_maps_javax_and_multiword_sql_types() {
+        let files = vec![
+            file(
+                "src/main/java/demo/Doc.java",
+                "package demo;\nimport jakarta.persistence.*;\n@Entity\npublic class Doc {\n    @Id private Long id;\n    private String body = \"\"\"\n        // not a comment\n        { @Entity }\n        \"\"\";\n}\n",
+            ),
+            file(
+                "src/main/java/demo/ClaimResource.java",
+                "package demo;\nimport javax.ws.rs.*;\n@Path(\"/claims\")\npublic class ClaimResource {\n    @GET\n    public String list() { return \"ok\"; }\n}\n",
+            ),
+            file(
+                "pom.xml",
+                r#"<project><artifactId>legacy</artifactId><dependencies><dependency><groupId>javax</groupId><artifactId>javaee-api</artifactId><version>8.0</version></dependency></dependencies></project>"#,
+            ),
+        ];
+        let p = analyze_project("legacy".into(), "Legacy".into(), "/tmp/legacy".into(), "disk".into(), files);
+        assert_eq!(p.framework, "Jakarta EE 8.0");
+        assert!(p.endpoints.iter().any(|e| e.method == "GET" && e.path == "/claims"));
+        let doc = p.entities.iter().find(|e| e.name == "Doc").expect("Doc entity");
+        assert!(doc.fields.iter().any(|f| f.name == "id" && f.is_id));
+        assert!(doc.fields.iter().any(|f| f.name == "body" && f.ty == "String"), "{:?}", doc.fields);
+
+        let gradle = r#"
+plugins { id 'org.springframework.boot' version '3.4.2' }
+dependencies {
+    implementation group: 'org.springframework.boot', name: 'spring-boot-starter-web', version: '3.4.2'
+    testImplementation group: 'org.junit.jupiter', name: 'junit-jupiter', version: '5.11.0'
+}
+targetCompatibility = JavaVersion.VERSION_21
+"#;
+        let g = analyze_project(
+            "gmap".into(),
+            "GMap".into(),
+            "/tmp/gmap".into(),
+            "disk".into(),
+            vec![file("build.gradle", gradle), file("src/main/java/demo/App.java", "package demo; class App {}")],
+        );
+        assert_eq!(g.framework, "Spring Boot 3.4");
+        assert_eq!(g.java_version, "21");
+        assert_eq!(g.dependencies.len(), 2, "{:?}", g.dependencies);
+        let web = g.dependencies.iter().find(|d| d.artifact == "spring-boot-starter-web").expect("map dependency");
+        assert_eq!(web.group, "org.springframework.boot");
+        assert_eq!(web.version, "3.4.2");
+        assert_eq!(web.category, "web");
+        assert!(
+            g.dependencies.iter().any(|d| d.artifact == "junit-jupiter" && d.scope == "test"),
+            "{:?}",
+            g.dependencies
+        );
+
+        let tables = parse_sql_schema(
+            "CREATE TABLE measure (id BIGINT, amount DOUBLE PRECISION NOT NULL, label CHARACTER VARYING(40), ts TIMESTAMP(6) WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP, span INTERVAL DAY TO SECOND, qty INT UNSIGNED NOT NULL);",
+        );
+        let t = &tables[0];
+        let col =
+            |name: &str| t.columns.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("{name}: {:?}", t.columns));
+        assert_eq!(col("amount").ty, "DOUBLE PRECISION");
+        assert!(!col("amount").nullable);
+        assert_eq!(col("label").ty, "CHARACTER VARYING(40)");
+        assert_eq!(col("ts").ty, "TIMESTAMP(6) WITH TIME ZONE");
+        assert_eq!(col("span").ty, "INTERVAL DAY TO SECOND");
+        assert_eq!(col("qty").ty, "INT UNSIGNED");
+        assert!(!col("qty").nullable);
+        let unicode_tables = parse_sql_schema("SELECT * FROM éaé中;\nCREATE TABLE t (id INT);\n");
+        assert!(unicode_tables.iter().any(|t| t.name == "t"), "unicode SQL must not panic: {:?}", unicode_tables);
+    }
+
+    #[test]
+    fn detects_field_typed_messaging_producers_and_flows() {
+        let files = vec![
+            file(
+                "src/main/java/demo/EventPublisher.java",
+                r#"
+package demo;
+import org.springframework.stereotype.Service;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.jms.core.JmsTemplate;
+import jakarta.jms.JMSContext;
+@Service
+public class EventPublisher {
+    private final KafkaTemplate<String, String> template;
+    private final RabbitTemplate amqp;
+    private final JmsTemplate mail;
+    private final JMSContext context;
+    public EventPublisher(KafkaTemplate<String, String> template, RabbitTemplate amqp, JmsTemplate mail, JMSContext context) {
+        this.template = template; this.amqp = amqp; this.mail = mail; this.context = context;
+    }
+    public void publish(String v) {
+        template.send("orders.created", v);
+        amqp.convertAndSend("orders.exchange", "orders.routed", v);
+        mail.convertAndSend("orders.mail", v);
+        context.createProducer().send("orders.chained", v);
+    }
+}
+"#,
+            ),
+            file(
+                "src/main/java/demo/PubController.java",
+                r#"
+package demo;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping("/pub")
+public class PubController {
+    private final EventPublisher publisher;
+    public PubController(EventPublisher publisher) { this.publisher = publisher; }
+    @PostMapping("/go")
+    public void go() { publisher.publish("x"); }
+}
+"#,
+            ),
+        ];
+        let p = analyze_project("msgs".into(), "Msgs".into(), "/tmp/msgs".into(), "disk".into(), files);
+        let producers: Vec<(&str, &str)> = p
+            .messages
+            .iter()
+            .filter(|m| m.direction == "produce")
+            .map(|m| (m.kind.as_str(), m.channel.as_str()))
+            .collect();
+        for want in [
+            ("Kafka", "orders.created"),
+            ("RabbitMQ", "orders.exchange"),
+            ("JMS", "orders.mail"),
+            ("JMS", "orders.chained"),
+        ] {
+            assert!(producers.contains(&want), "missing {want:?} in {producers:?}");
+        }
+        let flow = p.flows.iter().find(|f| f.id.contains("PubController")).expect("controller flow");
+        let labels: Vec<&str> = flow.steps.iter().map(|s| s.label.as_str()).collect();
+        assert!(labels.contains(&"Kafka → orders.created"), "{labels:?}");
+        assert!(labels.contains(&"RabbitMQ → orders.exchange"), "{labels:?}");
+        assert!(labels.contains(&"JMS → orders.mail"), "{labels:?}");
+        assert!(labels.contains(&"JMS → orders.chained"), "chained JMS send in flow: {labels:?}");
+    }
+
+    #[test]
+    fn skips_annotation_type_declarations_and_ignores_non_jms_chained_sends() {
+        let files = vec![
+            file(
+                "src/main/java/demo/Widget.java",
+                r#"
+package demo;
+import jakarta.persistence.*;
+@Retention(RetentionPolicy.RUNTIME)
+public @interface Marker {
+    String value() default "x";
+}
+@Entity
+public class Widget {
+    @Id private Long id;
+    @Column(name = "display_name") private String name;
+}
+"#,
+            ),
+            file(
+                "src/main/java/demo/MessagingService.java",
+                r#"
+package demo;
+import jakarta.jms.JMSContext;
+import org.springframework.stereotype.Service;
+@Service
+public class MessagingService {
+    private final JMSContext jmsContext;
+    private final MailClient mailClient;
+    public MessagingService(JMSContext jmsContext, MailClient mailClient) {
+        this.jmsContext = jmsContext; this.mailClient = mailClient;
+    }
+    public void publish(String body) {
+        jmsContext.createProducer().send("orders.chained", body);
+        mailClient.fluent().send("not-jms");
+        String literal = "producer.send(not-a-call)";
+        log(literal);
+    }
+}
+"#,
+            ),
+            file(
+                "src/main/java/demo/PublishController.java",
+                r#"
+package demo;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping("/pub")
+public class PublishController {
+    private final MessagingService service;
+    public PublishController(MessagingService service) { this.service = service; }
+    @PostMapping("/go")
+    public void go() { service.publish("x"); }
+}
+"#,
+            ),
+        ];
+        let p = analyze_project("anno-msg".into(), "AnnoMsg".into(), "/tmp/anno-msg".into(), "disk".into(), files);
+        let widget = p.entities.iter().find(|e| e.name == "Widget").expect("entity after @interface declaration");
+        assert!(widget.fields.iter().any(|f| f.name == "name" && f.column == "display_name"), "{:?}", widget.fields);
+        let produced: Vec<&str> =
+            p.messages.iter().filter(|m| m.direction == "produce").map(|m| m.channel.as_str()).collect();
+        assert_eq!(
+            produced,
+            vec!["orders.chained"],
+            "non-JMS chains and literals must not become messages: {produced:?}"
+        );
+        let flow = p.flows.iter().find(|f| f.id.contains("PublishController")).expect("publish flow");
+        let labels: Vec<&str> = flow.steps.iter().map(|s| s.label.as_str()).collect();
+        assert!(labels.contains(&"JMS → orders.chained"), "chained JMS send belongs to the flow: {labels:?}");
+    }
+
+    #[test]
+    fn parses_annotation_arrays_generic_methods_quoted_sql_and_property_forms() {
+        let files = vec![
+            file(
+                "src/main/java/demo/ItemController.java",
+                r#"
+package demo;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping({"/api", "/v2"})
+public class ItemController {
+    @GetMapping(value = {"/items", "/all"})
+    public String list() { return "ok"; }
+    @PostMapping(path = "/items")
+    public String create() { return "ok"; }
+}
+"#,
+            ),
+            file(
+                "src/main/java/demo/GenericService.java",
+                r#"
+package demo;
+import org.springframework.stereotype.Service;
+import java.util.List;
+@Service
+public class GenericService {
+    public <T extends Comparable<T>> T pick(List<T> xs) { return xs.get(0); }
+}
+"#,
+            ),
+            file(
+                "src/main/java/demo/OrderConsumer.java",
+                r#"
+package demo;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.stereotype.Component;
+@Component
+public class OrderConsumer {
+    @KafkaListener(topics = {"orders.created", "orders.paid"})
+    public void on(String body) {}
+}
+"#,
+            ),
+            file(
+                "src/main/resources/application.properties",
+                "server.port 9090\nfeature.enabled\nspring.datasource.url   jdbc:postgresql://db/shop\n",
+            ),
+            file(
+                "src/main/resources/schema.sql",
+                r#"
+CREATE TABLE "orders" (
+  "id" BIGINT PRIMARY KEY,
+  "unique" VARCHAR(10),
+  "references" VARCHAR(10),
+  "first name" VARCHAR(20),
+  CONSTRAINT "pk orders" PRIMARY KEY ("id"),
+  CONSTRAINT "fk orders" FOREIGN KEY ("id") REFERENCES public."customer"("id")
+);
+"#,
+            ),
+        ];
+        let p =
+            analyze_project("parse-more".into(), "ParseMore".into(), "/tmp/parse-more".into(), "disk".into(), files);
+        let list = p.endpoints.iter().find(|e| e.handler == "list").expect("array-path endpoint");
+        assert_eq!(list.path, "/api/items", "{:?}", p.endpoints);
+        let create = p.endpoints.iter().find(|e| e.handler == "create").expect("path= endpoint");
+        assert_eq!(create.path, "/api/items", "{:?}", p.endpoints);
+        let svc = p.beans.iter().find(|b| b.name == "GenericService").expect("generic service bean");
+        let pick = svc.methods.iter().find(|m| m.name == "pick").expect("pick method");
+        assert_eq!(pick.returns, "T", "nested generic method type parameter: {pick:?}");
+        assert!(pick.signature.contains("pick("), "{pick:?}");
+        let topics: Vec<&str> = p.messages.iter().filter(|m| m.kind == "Kafka").map(|m| m.channel.as_str()).collect();
+        assert!(topics.contains(&"orders.created") && topics.contains(&"orders.paid"), "{topics:?}");
+        assert_eq!(p.server_port, "9090");
+        assert_eq!(p.db_url, "jdbc:postgresql://db/shop");
+        assert!(p.configs.iter().any(|c| c.key == "feature.enabled" && c.value.is_empty()), "{:?}", p.configs);
+        let orders = p.tables.iter().find(|t| t.name == "orders").expect("quoted orders table");
+        let col = |name: &str| {
+            orders
+                .columns
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("missing column {name}: {:?}", orders.columns))
+        };
+        assert!(col("id").pk && col("id").fk == "customer", "{:?}", orders.columns);
+        assert!(!col("unique").unique, "quoted keyword column must not be unique: {:?}", col("unique"));
+        assert!(col("references").fk.is_empty(), "quoted keyword column must not be a FK: {:?}", col("references"));
+        assert_eq!(col("first name").ty, "VARCHAR(20)");
     }
 }

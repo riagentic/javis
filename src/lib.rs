@@ -211,15 +211,10 @@ fn replace_named_arg(args: &str, new: &str) -> Option<String> {
     let mut out: Vec<String> = Vec::new();
     for part in parts {
         if !changed && annotation_arg_key(&part) == Some("name") {
-            let (k, v) = part.split_once('=')?;
-            let vt = v.trim();
-            if vt.len() >= 2
-                && ((vt.starts_with('"') && vt.ends_with('"')) || (vt.starts_with('\'') && vt.ends_with('\'')))
-            {
-                out.push(format!("{} = \"{new}\"", k.trim()));
-                changed = true;
-                continue;
-            }
+            let (k, _) = part.split_once('=')?;
+            out.push(format!("{} = \"{new}\"", k.trim()));
+            changed = true;
+            continue;
         }
         out.push(part);
     }
@@ -229,25 +224,26 @@ fn replace_named_arg(args: &str, new: &str) -> Option<String> {
 fn patch_table_name(content: &str, new: &str) -> String {
     let starts = line_spans(content);
     let nlines = line_count(content, &starts);
+    let code_masked = strip_java_code(content);
+    let code_lines: Vec<&str> = code_masked.split('\n').collect();
+    let comment_masked = strip_java_comments(content);
     let mut table_pos = None;
-    for i in 0..nlines {
-        let line = line_at(content, &starts, i);
-        let t = line.trim();
-        if t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") {
-            continue;
-        }
+    for (i, &line_start) in starts.iter().take(nlines).enumerate() {
+        let line = code_lines.get(i).copied().unwrap_or("");
         if let Some(p) = find_annotation_at(line, "Table") {
-            table_pos = Some(starts[i] + p);
+            table_pos = Some(line_start + p);
             break;
         }
     }
     if let Some(pos) = table_pos {
         let token_end = pos + "@Table".len();
-        let after = &content[token_end..];
-        let ws: usize = after.chars().take_while(|c| c.is_whitespace()).map(|c| c.len_utf8()).sum();
+        let after = &comment_masked[token_end..];
+        let ws: usize = after.chars().take_while(|c| *c == ' ' || *c == '\t').map(|c| c.len_utf8()).sum();
         if after[ws..].starts_with('(') {
             let open = token_end + ws;
-            let Some(close) = find_close_paren(content, open) else { return content.to_string() };
+            let Some(close) = find_close_paren(&comment_masked, open) else {
+                return content.to_string();
+            };
             let args = &content[open + 1..close];
             let new_args = if let Some(updated) = replace_named_arg(args, new) {
                 updated
@@ -262,20 +258,18 @@ fn patch_table_name(content: &str, new: &str) -> String {
     }
     // No @Table annotation yet: add one beside @Entity, or before the class declaration.
     for i in 0..nlines {
-        let line = line_at(content, &starts, i);
-        let t = line.trim();
-        if t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") {
-            continue;
-        }
+        let line = code_lines.get(i).copied().unwrap_or("");
         if find_annotation_at(line, "Entity").is_some() {
-            let indent: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+            let orig = line_at(content, &starts, i);
+            let indent: String = orig.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
             return format!("{}{indent}@Table(name = \"{new}\")\n{}", &content[..starts[i]], &content[starts[i]..]);
         }
     }
     for i in 0..nlines {
-        let line = line_at(content, &starts, i);
-        if line.contains("class ") {
-            let indent: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        let line = code_lines.get(i).copied().unwrap_or("");
+        if class_decl_keyword_pos(line).is_some() {
+            let orig = line_at(content, &starts, i);
+            let indent: String = orig.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
             return format!("{}{indent}@Table(name = \"{new}\")\n{}", &content[..starts[i]], &content[starts[i]..]);
         }
     }
@@ -318,27 +312,189 @@ fn clean_yaml_key(raw: &str) -> &str {
     }
 }
 
+fn xml_name_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.')
+}
+
+/// Span of one XML attribute value (inside its quotes) within a tag slice.
+fn xml_attr_span(tag: &str, attr: &str) -> Option<(usize, usize)> {
+    let b = tag.as_bytes();
+    let ab = attr.as_bytes();
+    let mut i = 0usize;
+    while i + ab.len() <= b.len() {
+        let after = i + ab.len();
+        if &b[i..after] == ab && (i == 0 || !xml_name_char(b[i - 1])) && (after == b.len() || !xml_name_char(b[after]))
+        {
+            let mut j = after;
+            while j < b.len() && (b[j] as char).is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b'=' {
+                j += 1;
+                while j < b.len() && (b[j] as char).is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < b.len() && (b[j] == b'"' || b[j] == b'\'') {
+                    let q = b[j] as char;
+                    let start = j + 1;
+                    if let Some(end) = tag[start..].find(q) {
+                        return Some((start, start + end));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Replace XML comments with spaces while preserving byte offsets and newlines.
+fn xml_comments_spaced(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0usize;
+    while i + 3 < b.len() {
+        if &b[i..i + 4] == b"<!--" {
+            for byte in out.iter_mut().take(i + 4).skip(i) {
+                *byte = b' ';
+            }
+            i += 4;
+            while i < b.len() {
+                if i + 2 < b.len() && &b[i..i + 3] == b"-->" {
+                    for byte in out.iter_mut().take(i + 3).skip(i) {
+                        *byte = b' ';
+                    }
+                    i += 3;
+                    break;
+                }
+                if b[i] != b'\n' {
+                    out[i] = b' ';
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Offset of the `>` closing the XML tag started at `start` (relative to `start`), skipping quoted values.
+fn xml_tag_end(s: &str, start: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = start;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' || c == b'\'' {
+            i += 1;
+            while i < b.len() && b[i] != c {
+                i += 1;
+            }
+            if i < b.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'>' {
+            return Some(i - start);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn patch_persistence_properties(content: &str, key: &str, new_value: &str) -> Option<String> {
+    let cleaned = xml_comments_spaced(content);
+    let mut repls: Vec<(usize, usize, String)> = Vec::new();
+    let mut search = 0usize;
+    while let Some(rel) = cleaned[search..].find("<property") {
+        let tag_start = search + rel;
+        let Some(gt_rel) = xml_tag_end(&cleaned, tag_start) else { break };
+        let tag_end = tag_start + gt_rel + 1;
+        let tag = &cleaned[tag_start..tag_end];
+        if let Some((ns, ne)) = xml_attr_span(tag, "name")
+            && &tag[ns..ne] == key
+            && let Some((vs, ve)) = xml_attr_span(tag, "value")
+        {
+            let escaped = new_value
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+                .replace('\'', "&apos;");
+            if cleaned[tag_start + vs..tag_start + ve] != escaped {
+                repls.push((tag_start + vs, tag_start + ve, escaped));
+            }
+        }
+        search = tag_end;
+    }
+    if repls.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    for (s, e, new) in repls {
+        if s < cursor {
+            continue;
+        }
+        out.push_str(&content[cursor..s]);
+        out.push_str(&new);
+        cursor = e;
+    }
+    out.push_str(&content[cursor..]);
+    Some(out)
+}
+
+/// Trailing YAML `# comment` (with whitespace before it) outside quotes in a mapping value.
+fn yaml_comment_suffix(s: &str) -> &str {
+    let b = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == b'\\' && q == b'"' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+        } else if c == b'"' || c == b'\'' {
+            quote = Some(c);
+        } else if c == b'#' && (i == 0 || b[i - 1].is_ascii_whitespace()) {
+            let mut start = i;
+            while start > 0 && b[start - 1].is_ascii_whitespace() {
+                start -= 1;
+            }
+            return &s[start..];
+        }
+        i += 1;
+    }
+    ""
+}
+
 fn patch_config_value(content: &str, key: &str, new_value: &str) -> String {
-    if content.contains("<property") || content.contains("<jta-data-source>") {
+    let cleaned = xml_comments_spaced(content);
+    let xml_mode = cleaned.lines().any(|l| {
+        let t = l.trim_start();
+        !t.starts_with('#') && !t.starts_with('!') && (t.contains("<property") || t.contains("<jta-data-source>"))
+    });
+    if xml_mode {
         if key == "jakarta.persistence.jta-data-source"
-            && let Some(open) = content.find("<jta-data-source>")
+            && let Some(open) = cleaned.find("<jta-data-source>")
         {
             let from = open + "<jta-data-source>".len();
-            if let Some(e) = content[from..].find("</jta-data-source>") {
+            if let Some(e) = cleaned[from..].find("</jta-data-source>") {
                 return format!("{}{}{}", &content[..from], new_value, &content[from + e..]);
             }
         }
-        // persistence.xml: name="key" value="old"
-        if let Some(kpos) = content.find(&format!("name=\"{key}\""))
-            && let Some(vrel) = content[kpos..].find("value=\"")
-        {
-            let vs = kpos + vrel + 7;
-            if let Some(ve) = content[vs..].find('"') {
-                return format!("{}{}{}", &content[..vs], new_value, &content[vs + ve..]);
-            }
+        if let Some(patched) = patch_persistence_properties(content, key, new_value) {
+            return patched;
         }
         return content.to_string();
     }
+    let ending = if content.contains("\r\n") { "\r\n" } else { "\n" };
     let mut lines: Vec<String> = Vec::new();
     let mut stack: Vec<(usize, String)> = Vec::new();
     for line in content.lines() {
@@ -349,19 +505,21 @@ fn patch_config_value(content: &str, key: &str, new_value: &str) -> String {
             continue;
         }
         let yaml_colon = yaml_mapping_colon(trimmed);
-        if let Some(eq) = trimmed.find('=')
-            && yaml_colon.is_none_or(|colon| eq < colon)
+        if !trimmed.starts_with('-')
+            && yaml_colon.is_none()
+            && let Some((ke, vs)) = analyzer::properties_split(trimmed)
         {
-            let lhs = &trimmed[..eq];
-            if lhs.trim() == key {
-                let after = &trimmed[eq + 1..];
-                let spaces = &after[..after.len() - after.trim_start().len()];
-                let gap = if spaces.is_empty() { " " } else { spaces };
-                lines.push(format!("{indent}{lhs}={gap}{new_value}"));
-            } else {
-                lines.push(line.to_string());
+            let key_part = trimmed[..ke].trim_end();
+            if key_part == key {
+                let mut sep = trimmed[ke..vs].to_string();
+                if sep.is_empty() {
+                    sep = "=".into();
+                } else if sep == ":" {
+                    sep = ": ".into();
+                }
+                lines.push(format!("{indent}{key_part}{sep}{new_value}"));
+                continue;
             }
-            continue;
         }
         if trimmed.starts_with('-') {
             lines.push(line.to_string());
@@ -385,7 +543,8 @@ fn patch_config_value(content: &str, key: &str, new_value: &str) -> String {
         if full_key == key {
             let spaces = &after_colon[..after_colon.len() - after_colon.trim_start().len()];
             let gap = if spaces.is_empty() { " " } else { spaces };
-            lines.push(format!("{indent}{raw_key}:{gap}{new_value}"));
+            let comment = yaml_comment_suffix(after_colon);
+            lines.push(format!("{indent}{raw_key}:{gap}{new_value}{comment}"));
             continue;
         }
         if value_part.is_empty() || value_part.starts_with('#') {
@@ -393,9 +552,9 @@ fn patch_config_value(content: &str, key: &str, new_value: &str) -> String {
         }
         lines.push(line.to_string());
     }
-    let mut out = lines.join("\n");
+    let mut out = lines.join(ending);
     if content.ends_with('\n') {
-        out.push('\n');
+        out.push_str(ending);
     }
     out
 }
@@ -539,44 +698,104 @@ fn paren_counts(line: &str) -> (i32, i32) {
     (opens, closes)
 }
 
-fn line_has_field_decl(line: &str, field_name: &str) -> bool {
-    let t = line.trim();
-    if t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") {
-        return false;
+/// Line index of the class field declaration for `field_name`. Scans masked code (comments and
+/// literals blanked) and tracks brace/paren nesting so method parameters, locals, comments and
+/// strings cannot match; the shallowest class-body declaration wins.
+fn find_field_line(content: &str, field_name: &str) -> Option<usize> {
+    if field_name.is_empty() {
+        return None;
     }
-    let b = t.as_bytes();
-    let needle = field_name.as_bytes();
-    let mut i = 0usize;
-    while i + needle.len() <= b.len() {
-        if &b[i..i + needle.len()] == needle {
-            let before_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$');
-            let mut j = i + needle.len();
-            let after_ok = j >= b.len() || !(b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'$');
-            if before_ok && after_ok {
+    let masked = strip_java_code(content);
+    let lines: Vec<&str> = masked.split('\n').collect();
+    let mut depth = 0i32;
+    let mut paren = 0i32;
+    let mut best: Option<(i32, usize)> = None;
+    for (li, line) in lines.iter().enumerate() {
+        let b = line.as_bytes();
+        let mut line_depth = depth;
+        let mut line_paren = paren;
+        let mut i = 0usize;
+        while i < b.len() {
+            let c = b[i];
+            if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
+                    i += 1;
+                }
+                if &line[start..i] != field_name || line_depth <= 0 || line_paren != 0 {
+                    continue;
+                }
+                let mut j = i;
                 while j < b.len() && b[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                if j >= b.len() || matches!(b[j], b';' | b'=' | b',') {
-                    return true;
+                if j < b.len() && !matches!(b[j], b';' | b'=' | b',') {
+                    continue;
                 }
+                let prev = line[..start].trim_end();
+                let Some(last) = prev.chars().last() else { continue };
+                if !(last.is_alphanumeric() || matches!(last, '_' | '$' | '>' | ']' | '?')) {
+                    continue;
+                }
+                let last_word =
+                    prev.rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).next().unwrap_or("");
+                if matches!(
+                    last_word,
+                    "return"
+                        | "new"
+                        | "throw"
+                        | "case"
+                        | "yield"
+                        | "else"
+                        | "do"
+                        | "try"
+                        | "if"
+                        | "while"
+                        | "for"
+                        | "switch"
+                        | "assert"
+                        | "instanceof"
+                        | "package"
+                        | "import"
+                ) {
+                    continue;
+                }
+                if best.is_none_or(|(bd, _)| line_depth < bd) {
+                    best = Some((line_depth, li));
+                }
+                continue;
             }
+            match c {
+                b'(' => line_paren += 1,
+                b')' => line_paren -= 1,
+                b'{' if line_paren == 0 => line_depth += 1,
+                b'}' if line_paren == 0 => line_depth -= 1,
+                _ => {}
+            }
+            i += 1;
         }
-        i += 1;
+        // Identifiers were skipped by the scanning branch above; still consume other punctuation.
+        depth = line_depth;
+        paren = line_paren;
     }
-    false
+    best.map(|(_, li)| li)
 }
 
 /// Set `key = value` on the field's `@Column` annotation, adding one if the field has none.
-/// Handles annotations on preceding lines or inline with the field declaration.
 fn patch_column_attr(content: &str, field_name: &str, key: &str, value: &str) -> String {
+    patch_annotation_attr(content, field_name, "Column", key, value)
+}
+
+/// Set `key = value` on one field annotation (`@Column`, `@JoinColumn`, ...) or add it when missing.
+/// Handles annotations on preceding lines or inline with the field declaration.
+fn patch_annotation_attr(content: &str, field_name: &str, ann_name: &str, key: &str, value: &str) -> String {
     let starts = line_spans(content);
-    let nlines = line_count(content, &starts);
-    let Some(fi) = (0..nlines).find(|&i| line_has_field_decl(line_at(content, &starts, i), field_name)) else {
+    let Some(fi) = find_field_line(content, field_name) else {
         return content.to_string();
     };
-    if let Some((start, end)) = find_field_annotation_span(content, &starts, fi, "Column") {
+    if let Some((start, end)) = find_field_annotation_span(content, &starts, fi, ann_name) {
         let ann = &content[start..end];
-        let after_name = 1 + "Column".len();
+        let after_name = 1 + ann_name.len();
         let rest = &ann[after_name..];
         let ws: usize = rest.chars().take_while(|c| *c == ' ' || *c == '\t').map(|c| c.len_utf8()).sum();
         if rest[ws..].starts_with('(') {
@@ -600,16 +819,19 @@ fn patch_column_attr(content: &str, field_name: &str, key: &str, value: &str) ->
             let updated = format!("{head}({}){suffix}", parts.join(", "));
             return format!("{}{updated}{}", &content[..start], &content[end..]);
         }
-        return format!("{}@Column({key} = {value}){}", &content[..start], &content[end..]);
+        return format!("{}@{ann_name}({key} = {value}){}", &content[..start], &content[end..]);
     }
     let line_start = starts[fi];
     let indent: String = content[line_start..].chars().take_while(|c| c.is_whitespace()).collect();
-    format!("{}{indent}@Column({key} = {value})\n{}", &content[..line_start], &content[line_start..])
+    format!("{}{indent}@{ann_name}({key} = {value})\n{}", &content[..line_start], &content[line_start..])
 }
 
 /// Find an annotation token (plus its argument list if present) on a field declaration or its preceding lines.
 fn find_field_annotation_span(content: &str, starts: &[usize], fi: usize, name: &str) -> Option<(usize, usize)> {
     let nlines = line_count(content, starts);
+    let masked = strip_java_comments(content);
+    let code = strip_java_code(content);
+    let code_lines: Vec<&str> = code.split('\n').collect();
     let mut order = vec![fi];
     let mut i = fi;
     let mut scanned = 0usize;
@@ -619,7 +841,7 @@ fn find_field_annotation_span(content: &str, starts: &[usize], fi: usize, name: 
         if i >= nlines {
             break;
         }
-        let t = line_at(content, starts, i).trim();
+        let t = code_lines.get(i).copied().unwrap_or("").trim();
         if t.ends_with(';') || t.ends_with('}') || t.ends_with('{') {
             break;
         }
@@ -629,14 +851,14 @@ fn find_field_annotation_span(content: &str, starts: &[usize], fi: usize, name: 
         if idx >= nlines {
             continue;
         }
-        let line = line_at(content, starts, idx);
+        let line = code_lines.get(idx).copied().unwrap_or("");
         if let Some(p) = find_annotation_at(line, name) {
             let abs = starts[idx] + p;
             let token_end = abs + 1 + name.len();
-            let after = &content[token_end..];
+            let after = &masked[token_end..];
             let ws: usize = after.chars().take_while(|c| *c == ' ' || *c == '\t').map(|c| c.len_utf8()).sum();
             let end = if after[ws..].starts_with('(') {
-                find_close_paren(content, token_end + ws).map(|c| c + 1).unwrap_or(token_end)
+                find_close_paren(&masked, token_end + ws).map(|c| c + 1).unwrap_or(token_end)
             } else {
                 token_end
             };
@@ -649,8 +871,7 @@ fn find_field_annotation_span(content: &str, starts: &[usize], fi: usize, name: 
 /// Add or remove `@GeneratedValue` on an entity field declaration.
 fn patch_generated_attr(content: &str, field_name: &str, on: bool) -> String {
     let starts = line_spans(content);
-    let nlines = line_count(content, &starts);
-    let Some(fi) = (0..nlines).find(|&i| line_has_field_decl(line_at(content, &starts, i), field_name)) else {
+    let Some(fi) = find_field_line(content, field_name) else {
         return content.to_string();
     };
     if on {
@@ -696,20 +917,569 @@ fn capitalize_first(s: &str) -> String {
     }
 }
 
-/// Rename JavaBean getter/setter/is-accessors for a field across a source file.
-fn replace_field_accessors(content: &str, old: &str, new: &str) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JavaTokKind {
+    Ident,
+    Punct,
+}
+
+struct JavaTok {
+    start: usize,
+    end: usize,
+    kind: JavaTokKind,
+}
+
+/// Skip a Java string/char literal (including `"""` text blocks) starting at `i`.
+fn skip_java_literal(b: &[u8], i: usize) -> usize {
+    if b[i] == b'"' && i + 2 < b.len() && b[i + 1] == b'"' && b[i + 2] == b'"' {
+        let mut j = i + 3;
+        while j + 2 < b.len() {
+            if b[j] == b'\\' {
+                j = (j + 2).min(b.len());
+                continue;
+            }
+            if b[j] == b'"' && b[j + 1] == b'"' && b[j + 2] == b'"' {
+                return j + 3;
+            }
+            j += 1;
+        }
+        return b.len();
+    }
+    let q = b[i];
+    let mut j = i + 1;
+    while j < b.len() {
+        if b[j] == b'\\' {
+            j = (j + 2).min(b.len());
+            continue;
+        }
+        if b[j] == q {
+            return j + 1;
+        }
+        j += 1;
+    }
+    b.len()
+}
+
+/// Replace Java comments with spaces, preserving byte positions and newlines.
+fn strip_java_comments(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'"' || b[i] == b'\'' {
+            i = skip_java_literal(b, i);
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                out[i] = b' ';
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            out[i] = b' ';
+            out[i + 1] = b' ';
+            i += 2;
+            while i < b.len() {
+                if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    i += 2;
+                    break;
+                }
+                if b[i] != b'\n' {
+                    out[i] = b' ';
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Replace Java comments and string/char literal contents with spaces, preserving byte
+/// positions and newlines, so declaration/method lookup never matches code-like text
+/// inside comments, strings or text blocks.
+fn strip_java_code(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'"' || b[i] == b'\'' {
+            let end = skip_java_literal(b, i).min(b.len());
+            for byte in out.iter_mut().take(end).skip(i) {
+                if *byte != b'\n' {
+                    *byte = b' ';
+                }
+            }
+            i = end;
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            while i < b.len() && b[i] != b'\n' {
+                out[i] = b' ';
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            out[i] = b' ';
+            out[i + 1] = b' ';
+            i += 2;
+            while i < b.len() {
+                if b[i] == b'*' && i + 1 < b.len() && b[i + 1] == b'/' {
+                    out[i] = b' ';
+                    out[i + 1] = b' ';
+                    i += 2;
+                    break;
+                }
+                if b[i] != b'\n' {
+                    out[i] = b' ';
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Identifier/punctuation tokens of Java code, skipping comments, literals and whitespace.
+fn java_tokens(src: &str) -> Vec<JavaTok> {
+    let b = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < b.len() { i + 2 } else { b.len() };
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            i = skip_java_literal(b, i);
+            continue;
+        }
+        if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
+                i += 1;
+            }
+            out.push(JavaTok { start, end: i, kind: JavaTokKind::Ident });
+            continue;
+        }
+        out.push(JavaTok { start: i, end: i + 1, kind: JavaTokKind::Punct });
+        i += 1;
+    }
+    out
+}
+
+fn tok_punct(src: &str, t: &JavaTok, ch: u8) -> bool {
+    t.kind == JavaTokKind::Punct && src.as_bytes().get(t.start).copied() == Some(ch)
+}
+
+fn accessor_map(old: &str, new: &str) -> Vec<(String, String)> {
+    let old_cap = capitalize_first(old);
+    let new_cap = capitalize_first(new);
+    ["get", "set", "is"].iter().map(|p| (format!("{p}{old_cap}"), format!("{p}{new_cap}"))).collect()
+}
+
+/// Update `mappedBy = "old"` annotation values in an inverse-side entity source.
+fn patch_mapped_by(content: &str, old: &str, new: &str) -> String {
+    if old.is_empty() || old == new {
+        return content.to_string();
+    }
+    let b = content.as_bytes();
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < b.len() { i + 2 } else { b.len() };
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            i = skip_java_literal(b, i);
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
+                i += 1;
+            }
+            if &content[start..i] == "mappedBy" {
+                let mut j = i;
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < b.len() && b[j] == b'=' {
+                    j += 1;
+                    while j < b.len() && b[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < b.len() && (b[j] == b'"' || b[j] == b'\'') {
+                        let end = skip_java_literal(b, j);
+                        if end >= j + 2 && b[end - 1] == b[j] && &content[j + 1..end - 1] == old {
+                            out.push_str(&content[cursor..j + 1]);
+                            out.push_str(new);
+                            cursor = end - 1;
+                        }
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out.push_str(&content[cursor..]);
+    out
+}
+
+/// Rename JavaBean getter/setter/is-accessors for a field inside the owning entity's source file.
+/// Declaration/unqualified/`this.`/`Entity::` accessors follow; accessors on other receivers stay.
+fn replace_field_accessors(content: &str, entity_name: &str, old: &str, new: &str) -> String {
     if old == new {
         return content.to_string();
     }
-    let old_cap = capitalize_first(old);
-    let new_cap = capitalize_first(new);
-    let mut out = content.to_string();
-    for prefix in ["get", "set", "is"] {
-        let from = format!("{prefix}{old_cap}");
-        if out.contains(&from) {
-            out = replace_word(&out, &from, &format!("{prefix}{new_cap}"));
+    let map = accessor_map(old, new);
+    let toks = java_tokens(content);
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    for (i, t) in toks.iter().enumerate() {
+        if t.kind != JavaTokKind::Ident {
+            continue;
+        }
+        let word = &content[t.start..t.end];
+        let Some((_, repl)) = map.iter().find(|(from, _)| from == word) else { continue };
+        let prev = i.checked_sub(1).map(|p| &toks[p]);
+        if prev.is_some_and(|p| tok_punct(content, p, b'.')) {
+            let receiver_is_this = i >= 2
+                && toks[i - 2].kind == JavaTokKind::Ident
+                && &content[toks[i - 2].start..toks[i - 2].end] == "this";
+            if !receiver_is_this {
+                continue;
+            }
+        } else if i >= 3 && tok_punct(content, &toks[i - 1], b':') && tok_punct(content, &toks[i - 2], b':') {
+            let owner = &content[toks[i - 3].start..toks[i - 3].end];
+            if toks[i - 3].kind != JavaTokKind::Ident || !(owner == "this" || owner == entity_name) {
+                continue;
+            }
+        }
+        out.push_str(&content[cursor..t.start]);
+        out.push_str(repl);
+        cursor = t.end;
+    }
+    out.push_str(&content[cursor..]);
+    out
+}
+
+/// Update `mappedBy = "old"` only on annotations attached to one inverse relation field.
+fn patch_mapped_by_field(content: &str, field_name: &str, old: &str, new: &str) -> String {
+    if old.is_empty() || old == new {
+        return content.to_string();
+    }
+    let starts = line_spans(content);
+    let Some(fi) = find_field_line(content, field_name) else {
+        return content.to_string();
+    };
+    let masked = strip_java_comments(content);
+    let lines: Vec<&str> = masked.split('\n').collect();
+    let mut first = fi;
+    let mut i = fi;
+    let mut scanned = 0usize;
+    while i > 0 && scanned < 24 {
+        i -= 1;
+        scanned += 1;
+        let t = lines.get(i).copied().unwrap_or("").trim();
+        if t.ends_with(';') || t.ends_with('}') || t.ends_with('{') {
+            break;
+        }
+        first = i;
+    }
+    let start = starts[first];
+    let end = starts.get(fi + 1).copied().unwrap_or(content.len());
+    let region = &content[start..end];
+    let patched = patch_mapped_by(region, old, new);
+    if patched == region { content.to_string() } else { format!("{}{patched}{}", &content[..start], &content[end..]) }
+}
+
+/// Rename the field identifier in its entity file, skipping comments, literals, annotation
+/// argument keys, method names and qualified accesses on other objects.
+fn replace_field_identifiers(content: &str, old: &str, new: &str) -> String {
+    if old.is_empty() || old == new {
+        return content.to_string();
+    }
+    let toks = java_tokens(content);
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    for (i, t) in toks.iter().enumerate() {
+        if t.kind != JavaTokKind::Ident {
+            continue;
+        }
+        if &content[t.start..t.end] != old {
+            continue;
+        }
+        let prev = i.checked_sub(1).map(|p| &toks[p]);
+        let next = toks.get(i + 1);
+        if prev.is_some_and(|p| tok_punct(content, p, b'(') || tok_punct(content, p, b','))
+            && next.is_some_and(|n| tok_punct(content, n, b'='))
+        {
+            continue;
+        }
+        if next.is_some_and(|n| tok_punct(content, n, b'(')) {
+            continue;
+        }
+        if let Some(p) = prev
+            && tok_punct(content, p, b'.')
+        {
+            let receiver_is_this = i >= 2
+                && toks[i - 2].kind == JavaTokKind::Ident
+                && &content[toks[i - 2].start..toks[i - 2].end] == "this";
+            if !receiver_is_this {
+                continue;
+            }
+        }
+        if i >= 2 && tok_punct(content, &toks[i - 1], b':') && tok_punct(content, &toks[i - 2], b':') {
+            continue;
+        }
+        out.push_str(&content[cursor..t.start]);
+        out.push_str(new);
+        cursor = t.end;
+    }
+    out.push_str(&content[cursor..]);
+    out
+}
+
+/// Collect local variable names declared with `entity_name` as their type (including arrays and
+/// fully qualified types), plus `var x = new Entity(...)` / `(Entity)` cast declarations. Container
+/// generics (`List<Entity>`) and nested constructor calls (`mapper.toDto(new Entity())`) are not
+/// treated as `Entity`-typed variables.
+fn entity_typed_vars(content: &str, entity_name: &str) -> Vec<String> {
+    let toks = java_tokens(content);
+    let mut vars: Vec<String> = Vec::new();
+    let push = |vars: &mut Vec<String>, var: &str| {
+        if is_java_ident(var) && !vars.iter().any(|v| v == var) {
+            vars.push(var.to_string());
+        }
+    };
+    let word_of = |t: &JavaTok| -> &str { &content[t.start..t.end] };
+    for (i, t) in toks.iter().enumerate() {
+        if t.kind != JavaTokKind::Ident || word_of(t) != entity_name {
+            continue;
+        }
+        if i >= 1 {
+            let p = &toks[i - 1];
+            if tok_punct(content, p, b'@') || tok_punct(content, p, b'<') {
+                continue;
+            }
+            if p.kind == JavaTokKind::Ident
+                && matches!(
+                    word_of(p),
+                    "class"
+                        | "interface"
+                        | "record"
+                        | "enum"
+                        | "new"
+                        | "import"
+                        | "package"
+                        | "extends"
+                        | "implements"
+                        | "throws"
+                        | "instanceof"
+                )
+            {
+                continue;
+            }
+        }
+        let mut j = i + 1;
+        while j < toks.len() {
+            if tok_punct(content, &toks[j], b'[') && toks.get(j + 1).is_some_and(|x| tok_punct(content, x, b']')) {
+                j += 2;
+                continue;
+            }
+            if tok_punct(content, &toks[j], b'.')
+                && toks.get(j + 1).is_some_and(|x| tok_punct(content, x, b'.'))
+                && toks.get(j + 2).is_some_and(|x| tok_punct(content, x, b'.'))
+            {
+                j += 3;
+                continue;
+            }
+            break;
+        }
+        let Some(var_tok) = toks.get(j) else { continue };
+        if var_tok.kind != JavaTokKind::Ident {
+            continue;
+        }
+        let var = word_of(var_tok);
+        let follow = toks.get(j + 1);
+        let ok_follow = match follow {
+            None => true,
+            Some(f) if f.kind == JavaTokKind::Punct => {
+                matches!(content.as_bytes()[f.start], b'=' | b';' | b',' | b')' | b':')
+            }
+            _ => false,
+        };
+        if ok_follow {
+            push(&mut vars, var);
         }
     }
+    // `var x = new Entity(...)` or `var x = (Entity) value`
+    for (i, t) in toks.iter().enumerate() {
+        if t.kind != JavaTokKind::Ident || word_of(t) != "var" {
+            continue;
+        }
+        if i > 0 && tok_punct(content, &toks[i - 1], b'.') {
+            continue;
+        }
+        let Some(name_tok) = toks.get(i + 1) else { continue };
+        if name_tok.kind != JavaTokKind::Ident || !toks.get(i + 2).is_some_and(|x| tok_punct(content, x, b'=')) {
+            continue;
+        }
+        let var = word_of(name_tok);
+        let j = i + 3;
+        let mut found = false;
+        if toks.get(j).is_some_and(|x| tok_punct(content, x, b'('))
+            && toks.get(j + 1).is_some_and(|x| x.kind == JavaTokKind::Ident && word_of(x) == entity_name)
+            && toks.get(j + 2).is_some_and(|x| tok_punct(content, x, b')'))
+        {
+            found = true;
+        } else if toks.get(j).is_some_and(|x| x.kind == JavaTokKind::Ident && word_of(x) == "new") {
+            let mut m = j + 1;
+            let mut last = String::new();
+            while let Some(tk) = toks.get(m) {
+                if tk.kind != JavaTokKind::Ident {
+                    break;
+                }
+                last = word_of(tk).to_string();
+                m += 1;
+                if toks.get(m).is_some_and(|x| tok_punct(content, x, b'.')) {
+                    m += 1;
+                    continue;
+                }
+                break;
+            }
+            if last == entity_name {
+                let mut n = m;
+                if toks.get(n).is_some_and(|x| tok_punct(content, x, b'<')) {
+                    let mut depth = 0i32;
+                    while n < toks.len() {
+                        if tok_punct(content, &toks[n], b'<') {
+                            depth += 1;
+                        } else if tok_punct(content, &toks[n], b'>') {
+                            depth -= 1;
+                            if depth == 0 {
+                                n += 1;
+                                break;
+                            }
+                        }
+                        n += 1;
+                    }
+                }
+                if toks.get(n).is_some_and(|x| tok_punct(content, x, b'(') || tok_punct(content, x, b'[')) {
+                    found = true;
+                }
+            }
+        }
+        if found {
+            push(&mut vars, var);
+        }
+    }
+    vars
+}
+
+/// Replace all occurrences of a Java identifier in code, skipping comments and literals.
+fn replace_java_identifier(content: &str, old: &str, new: &str) -> String {
+    if old.is_empty() || old == new {
+        return content.to_string();
+    }
+    let toks = java_tokens(content);
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    for t in &toks {
+        if t.kind != JavaTokKind::Ident || &content[t.start..t.end] != old {
+            continue;
+        }
+        out.push_str(&content[cursor..t.start]);
+        out.push_str(new);
+        cursor = t.end;
+    }
+    out.push_str(&content[cursor..]);
+    out
+}
+
+/// Rename getter/setter/is-accessor calls on `entity_name`-typed receivers in another Java file.
+fn replace_entity_accessors(content: &str, entity_name: &str, old: &str, new: &str) -> String {
+    if old == new {
+        return content.to_string();
+    }
+    let map = accessor_map(old, new);
+    let toks = java_tokens(content);
+    let vars = entity_typed_vars(content, entity_name);
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    for (i, t) in toks.iter().enumerate() {
+        if t.kind != JavaTokKind::Ident {
+            continue;
+        }
+        let word = &content[t.start..t.end];
+        let Some((_, repl)) = map.iter().find(|(from, _)| from == word) else { continue };
+        let mut receiver_ok = false;
+        if i >= 2 && tok_punct(content, &toks[i - 1], b'.') && toks[i - 2].kind == JavaTokKind::Ident {
+            let recv = &content[toks[i - 2].start..toks[i - 2].end];
+            if recv == entity_name || vars.iter().any(|v| v == recv) {
+                receiver_ok = true;
+            }
+        }
+        if i >= 3
+            && tok_punct(content, &toks[i - 1], b':')
+            && tok_punct(content, &toks[i - 2], b':')
+            && toks[i - 3].kind == JavaTokKind::Ident
+        {
+            let recv = &content[toks[i - 3].start..toks[i - 3].end];
+            if recv == entity_name || vars.iter().any(|v| v == recv) {
+                receiver_ok = true;
+            }
+        }
+        if !receiver_ok {
+            continue;
+        }
+        out.push_str(&content[cursor..t.start]);
+        out.push_str(repl);
+        cursor = t.end;
+    }
+    out.push_str(&content[cursor..]);
     out
 }
 
@@ -717,21 +1487,20 @@ fn replace_field_accessors(content: &str, old: &str, new: &str) -> String {
 fn table_annotation_has_name(content: &str) -> bool {
     let starts = line_spans(content);
     let nlines = line_count(content, &starts);
-    for i in 0..nlines {
-        let line = line_at(content, &starts, i);
-        let t = line.trim();
-        if t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") {
-            continue;
-        }
+    let code_masked = strip_java_code(content);
+    let code_lines: Vec<&str> = code_masked.split('\n').collect();
+    let comment_masked = strip_java_comments(content);
+    for (i, &line_start) in starts.iter().take(nlines).enumerate() {
+        let line = code_lines.get(i).copied().unwrap_or("");
         if let Some(p) = find_annotation_at(line, "Table") {
-            let abs = starts[i] + p;
+            let abs = line_start + p;
             let token_end = abs + 1 + "Table".len();
-            let after = &content[token_end..];
+            let after = &comment_masked[token_end..];
             let ws: usize = after.chars().take_while(|c| *c == ' ' || *c == '\t').map(|c| c.len_utf8()).sum();
             if after[ws..].starts_with('(') {
                 let open = token_end + ws;
-                if let Some(close) = find_close_paren(content, open) {
-                    let inner = &content[open + 1..close];
+                if let Some(close) = find_close_paren(&comment_masked, open) {
+                    let inner = &comment_masked[open + 1..close];
                     return split_annotation_args(inner).iter().any(|p| annotation_arg_key(p) == Some("name"));
                 }
             }
@@ -763,6 +1532,82 @@ fn rename_table_in_flows(proj: &mut Project, old_table: &str, new_table: &str) {
         if issue.title.contains(old_table) {
             issue.title = replace_word(&issue.title, old_table, new_table);
         }
+    }
+}
+
+/// Recompute a source file's line/byte metadata after its content is patched in place.
+fn sync_file_meta(f: &mut SourceFile) {
+    f.lines = f.content.lines().count() as u32;
+    f.size = f.content.len() as u32;
+}
+
+fn refresh_stats_loc(proj: &mut Project) {
+    proj.stats.loc = proj.files.iter().map(|f| f.lines).sum();
+}
+
+/// Whether a selection still resolves to an item in the analyzed model.
+fn selection_valid(proj: &Project, sel: &Selection) -> bool {
+    match sel.kind.as_str() {
+        "" => true,
+        "entity" => proj.entities.iter().any(|e| e.id == sel.id),
+        "field" => sel.id.split_once('#').is_some_and(|(eid, fname)| {
+            proj.entities.iter().any(|e| e.id == eid && e.fields.iter().any(|f| f.name == fname))
+        }),
+        "bean" => proj.beans.iter().any(|b| b.id == sel.id),
+        "endpoint" => proj.endpoints.iter().any(|e| e.id == sel.id),
+        "table" => proj.tables.iter().any(|t| t.id == sel.id),
+        "column" => sel.id.split_once('#').is_some_and(|(tid, cname)| {
+            proj.tables.iter().any(|t| t.id == tid && t.columns.iter().any(|c| c.name == cname))
+        }),
+        "flow" => proj.flows.iter().any(|f| f.id == sel.id),
+        "step" => sel
+            .id
+            .rsplit_once('#')
+            .is_some_and(|(fid, sid)| proj.flows.iter().any(|f| f.id == fid && f.steps.iter().any(|s| s.id == sid))),
+        "message" => proj.messages.iter().any(|m| m.id == sel.id),
+        "config" => proj.configs.iter().any(|c| c.id == sel.id),
+        "dependency" => proj.dependencies.iter().any(|d| format!("dep:{}:{}", d.group, d.artifact) == sel.id),
+        "file" => proj.files.iter().any(|f| f.path == sel.id),
+        "issue" => proj.issues.iter().any(|i| i.id == sel.id),
+        _ => false,
+    }
+}
+
+/// Replace a renamed class/bean/entity name in model type strings and flow text so the live model
+/// matches the source after Java-aware renames.
+fn sync_renamed_type_in_model(proj: &mut Project, old: &str, new_name: &str) {
+    proj.main_class = replace_word(&proj.main_class, old, new_name);
+    proj.run_command = replace_word(&proj.run_command, old, new_name);
+    for e in &mut proj.entities {
+        for f in &mut e.fields {
+            f.ty = replace_word(&f.ty, old, new_name);
+        }
+    }
+    for t in &mut proj.tables {
+        for c in &mut t.columns {
+            c.ty = replace_word(&c.ty, old, new_name);
+        }
+    }
+    for b in &mut proj.beans {
+        for m in &mut b.methods {
+            m.signature = replace_word(&m.signature, old, new_name);
+            m.returns = replace_word(&m.returns, old, new_name);
+        }
+    }
+    for ep in &mut proj.endpoints {
+        for p in &mut ep.params {
+            *p = replace_word(p, old, new_name);
+        }
+        ep.returns = replace_word(&ep.returns, old, new_name);
+    }
+    for flow in &mut proj.flows {
+        for st in &mut flow.steps {
+            st.label = replace_word(&st.label, old, new_name);
+            st.detail = replace_word(&st.detail, old, new_name);
+        }
+        flow.id = replace_word(&flow.id, old, new_name);
+        flow.trigger = replace_word(&flow.trigger, old, new_name);
+        flow.description = replace_word(&flow.description, old, new_name);
     }
 }
 
@@ -807,188 +1652,509 @@ fn is_route_path(s: &str) -> bool {
         })
 }
 
-/// Replace local column references in one SQL line, leaving `REFERENCES table(col)` targets untouched.
-fn replace_sql_column_refs(line: &str, old: &str, new: &str) -> String {
-    if old.is_empty() || old == new {
-        return line.to_string();
-    }
-    let b = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SqlTokKind {
+    Word,
+    Ident,
+    Punct,
+}
+
+struct SqlTok {
+    start: usize,
+    end: usize,
+    kind: SqlTokKind,
+}
+
+/// SQL tokens with comments and string literals skipped; quoted identifiers stay one token.
+fn sql_tokens(src: &str) -> Vec<SqlTok> {
+    let b = src.as_bytes();
+    let mut out = Vec::new();
     let mut i = 0usize;
     while i < b.len() {
-        if b[i] == b'-' && i + 1 < b.len() && b[i + 1] == b'-' {
-            out.push_str(&line[i..]);
-            break;
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
         }
-        if b[i] == b'\'' {
+        if c == b'-' && i + 1 < b.len() && b[i + 1] == b'-' {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        if c == b'\'' {
+            let mut j = i + 1;
+            while j < b.len() {
+                if b[j] == b'\\' {
+                    j = (j + 2).min(b.len());
+                    continue;
+                }
+                if b[j] == b'\'' {
+                    if j + 1 < b.len() && b[j + 1] == b'\'' {
+                        j += 2;
+                        continue;
+                    }
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        if c == b'"' || c == b'`' || c == b'[' {
+            let close = if c == b'[' { b']' } else { c };
             let start = i;
             i += 1;
             while i < b.len() {
-                if b[i] == b'\\' {
-                    i = (i + 2).min(b.len());
-                    continue;
-                }
-                let ch = b[i];
-                i += 1;
-                if ch == b'\'' {
+                if b[i] == close {
+                    if close != b']' && i + 1 < b.len() && b[i + 1] == close {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
                     break;
                 }
-            }
-            out.push_str(&line[start..i]);
-            continue;
-        }
-        if b[i] == b'"' || b[i] == b'`' {
-            let q = b[i];
-            let start = i;
-            i += 1;
-            while i < b.len() && b[i] != q {
                 i += 1;
             }
-            let closed = i < b.len();
-            if closed {
-                i += 1;
-            }
-            let inner = if closed { &line[start + 1..i - 1] } else { &line[start + 1..i] };
-            let prev_dot = line[..start].trim_end().ends_with('.');
-            if !prev_dot && inner == old {
-                out.push(q as char);
-                out.push_str(new);
-                if closed {
-                    out.push(q as char);
-                }
-            } else {
-                out.push_str(&line[start..i]);
-            }
+            out.push(SqlTok { start, end: i, kind: SqlTokKind::Ident });
             continue;
         }
-        if b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$' {
+        if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
             let start = i;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
                 i += 1;
             }
-            let word = &line[start..i];
-            let prev_dot = line[..start].trim_end().ends_with('.');
-            if !prev_dot && word.eq_ignore_ascii_case("references") {
-                out.push_str(word);
-                let ws0 = i;
-                while i < b.len() && b[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                out.push_str(&line[ws0..i]);
-                let table_start = i;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'$' | b'.' | b'"' | b'`'))
-                {
-                    i += 1;
-                }
-                out.push_str(&line[table_start..i]);
-                let ws1 = i;
-                while i < b.len() && b[i].is_ascii_whitespace() {
-                    i += 1;
-                }
-                if i < b.len() && b[i] == b'(' {
-                    out.push_str(&line[ws1..i]);
-                    if let Some(close) = find_close_paren(line, i) {
-                        out.push_str(&line[i..=close]);
-                        i = close + 1;
-                    } else {
-                        out.push_str(&line[i..]);
-                        i = b.len();
-                    }
-                } else {
-                    i = ws1;
-                }
-                continue;
-            }
-            if !prev_dot && word == old {
-                out.push_str(new);
-            } else {
-                out.push_str(word);
-            }
+            out.push(SqlTok { start, end: i, kind: SqlTokKind::Word });
             continue;
         }
-        let ch = line[i..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        i += ch.len_utf8();
+        out.push(SqlTok { start: i, end: i + 1, kind: SqlTokKind::Punct });
+        i += 1;
     }
     out
 }
 
-fn sql_table_matches(raw: &str, table: &str) -> bool {
-    let t = raw.trim().trim_matches('"').trim_matches('`');
-    let base = t.rsplit('.').next().unwrap_or(t).trim_matches('"').trim_matches('`');
-    base.eq_ignore_ascii_case(table)
+fn sql_ident_name(raw: &str) -> &str {
+    let t = raw.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"'))
+            || (t.starts_with('`') && t.ends_with('`'))
+            || (t.starts_with('[') && t.ends_with(']')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
 }
 
-/// Replace a column name inside one `CREATE TABLE <table> (...)` block of a SQL schema and
-/// in `CREATE INDEX ... ON <table>(...)` statements.
-fn patch_sql_column(content: &str, table: &str, old_col: &str, new_col: &str) -> String {
-    let mut out_lines: Vec<String> = Vec::new();
-    let mut in_table = false;
-    let mut depth = 0i32;
-    let mut opened = false;
-    for line in content.lines() {
-        let t = line.trim_start();
-        let lower = t.to_ascii_lowercase();
-        let mut just_opened = false;
-        if !in_table && lower.starts_with("create table") {
-            let mut rest = t[12..].trim_start();
-            if rest.len() >= 13 && rest[..13].eq_ignore_ascii_case("if not exists") {
-                rest = rest[13..].trim_start();
+fn sql_quoted_like(raw: &str, new: &str) -> String {
+    let t = raw.trim();
+    if t.starts_with('"') {
+        format!("\"{new}\"")
+    } else if t.starts_with('`') {
+        format!("`{new}`")
+    } else if t.starts_with('[') {
+        format!("[{new}]")
+    } else {
+        new.to_string()
+    }
+}
+
+/// Rename table references in DDL/DML (CREATE/ALTER/DROP TABLE, REFERENCES, CREATE INDEX ON)
+/// while leaving comments, string literals, column names and schema qualifiers untouched.
+fn patch_sql_table(content: &str, old_table: &str, new_table: &str) -> String {
+    if old_table.is_empty() || old_table == new_table {
+        return content.to_string();
+    }
+    let toks = sql_tokens(content);
+    let mut repls: Vec<(usize, usize, String)> = Vec::new();
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Ctx {
+        None,
+        AfterCreate,
+        AfterAlterDrop,
+        AfterInsert,
+        AfterDelete,
+        ExpectTable { allow_if: bool },
+    }
+    let mut ctx = Ctx::None;
+    let mut in_create_index = false;
+    let mut stmt_start = true;
+    for (ti, tok) in toks.iter().enumerate() {
+        let raw = &content[tok.start..tok.end];
+        if tok.kind == SqlTokKind::Punct {
+            let ch = content.as_bytes()[tok.start];
+            if ch == b';' {
+                ctx = Ctx::None;
+                in_create_index = false;
+                stmt_start = true;
+            } else {
+                if ctx != Ctx::None && ch == b'.' {
+                    // qualifier separator
+                } else if matches!(ctx, Ctx::ExpectTable { .. }) {
+                    ctx = Ctx::None;
+                }
+                if ch != b'.' {
+                    stmt_start = false;
+                }
             }
-            let raw: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '"' || *c == '`' || *c == '.')
-                .collect();
-            if sql_table_matches(&raw, table) {
-                in_table = true;
-                depth = 0;
-                opened = false;
-                just_opened = true;
-            }
-        } else if !in_table
-            && (lower.starts_with("create index") || lower.starts_with("create unique index"))
-            && let Some(on_pos) = lower.find(" on ")
-        {
-            let after_on = on_pos + 4;
-            let rest = &line[after_on..];
-            let ws: usize = rest.chars().take_while(|c| c.is_whitespace()).map(|c| c.len_utf8()).sum();
-            let ident: String = rest[ws..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '"' | '`' | '$'))
-                .collect();
-            if sql_table_matches(&ident, table) {
-                let cut = after_on + ws + ident.len();
-                out_lines.push(format!("{}{}", &line[..cut], replace_sql_column_refs(&line[cut..], old_col, new_col)));
+            continue;
+        }
+        let lower = raw.to_ascii_lowercase();
+        let at_stmt_start = stmt_start;
+        stmt_start = false;
+        match ctx {
+            Ctx::ExpectTable { allow_if } => {
+                if tok.kind == SqlTokKind::Word && allow_if && matches!(lower.as_str(), "if" | "not" | "exists") {
+                    continue;
+                }
+                let next_dot = toks
+                    .get(ti + 1)
+                    .is_some_and(|n| n.kind == SqlTokKind::Punct && content.as_bytes()[n.start] == b'.');
+                if next_dot {
+                    continue;
+                }
+                if sql_ident_name(raw).eq_ignore_ascii_case(old_table) {
+                    repls.push((tok.start, tok.end, sql_quoted_like(raw, new_table)));
+                }
+                ctx = Ctx::None;
                 continue;
             }
-        }
-        if in_table {
-            let replaced = if just_opened {
-                if let Some(open) = line.find('(') {
-                    format!("{}{}", &line[..=open], replace_sql_column_refs(&line[open + 1..], old_col, new_col))
-                } else {
-                    line.to_string()
+            Ctx::AfterCreate => {
+                if matches!(lower.as_str(), "or" | "replace" | "temporary" | "temp" | "global" | "local" | "unique") {
+                    continue;
                 }
-            } else {
-                replace_sql_column_refs(line, old_col, new_col)
-            };
-            out_lines.push(replaced);
-            let (opens, closes) = paren_counts(line);
-            if opens > 0 {
-                opened = true;
+                if lower == "table" {
+                    ctx = Ctx::ExpectTable { allow_if: true };
+                } else {
+                    if lower == "index" {
+                        in_create_index = true;
+                    }
+                    ctx = Ctx::None;
+                }
+                continue;
             }
-            depth += opens - closes;
-            if opened && depth <= 0 {
-                in_table = false;
+            Ctx::AfterAlterDrop => {
+                if lower == "table" {
+                    ctx = Ctx::ExpectTable { allow_if: true };
+                } else {
+                    ctx = Ctx::None;
+                }
+                continue;
             }
-        } else {
-            out_lines.push(line.to_string());
+            Ctx::AfterInsert => {
+                if lower == "into" {
+                    ctx = Ctx::ExpectTable { allow_if: false };
+                } else {
+                    ctx = Ctx::None;
+                }
+                continue;
+            }
+            Ctx::AfterDelete => {
+                if lower == "from" {
+                    ctx = Ctx::ExpectTable { allow_if: false };
+                } else {
+                    ctx = Ctx::None;
+                }
+                continue;
+            }
+            Ctx::None => {}
+        }
+        if at_stmt_start && lower == "update" {
+            ctx = Ctx::ExpectTable { allow_if: false };
+        } else if lower == "create" {
+            ctx = Ctx::AfterCreate;
+        } else if matches!(lower.as_str(), "alter" | "drop" | "truncate") {
+            ctx = Ctx::AfterAlterDrop;
+        } else if at_stmt_start && matches!(lower.as_str(), "insert" | "merge") {
+            ctx = Ctx::AfterInsert;
+        } else if at_stmt_start && lower == "delete" {
+            ctx = Ctx::AfterDelete;
+        } else if lower == "references" {
+            ctx = Ctx::ExpectTable { allow_if: false };
+        } else if in_create_index && lower == "on" {
+            in_create_index = false;
+            ctx = Ctx::ExpectTable { allow_if: false };
         }
     }
-    let mut out = out_lines.join("\n");
-    if content.ends_with('\n') {
-        out.push('\n');
+    if repls.is_empty() {
+        return content.to_string();
     }
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    for (s, e, new) in repls {
+        out.push_str(&content[cursor..s]);
+        out.push_str(&new);
+        cursor = e;
+    }
+    out.push_str(&content[cursor..]);
+    out
+}
+
+/// Index of the token closing the parenthesis opened at `open`.
+fn sql_paren_close(content: &str, toks: &[SqlTok], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (idx, t) in toks.iter().enumerate().skip(open) {
+        if t.kind != SqlTokKind::Punct {
+            continue;
+        }
+        match content.as_bytes()[t.start] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Consume a possibly schema-qualified table name from tokens; returns its leaf name and next index.
+fn sql_consume_table_name(content: &str, toks: &[SqlTok], mut i: usize) -> Option<(String, usize)> {
+    let first = toks.get(i)?;
+    if first.kind == SqlTokKind::Punct {
+        return None;
+    }
+    let mut leaf = sql_ident_name(&content[first.start..first.end]).to_string();
+    i += 1;
+    while i + 1 < toks.len() {
+        let dot = &toks[i];
+        if !(dot.kind == SqlTokKind::Punct && content.as_bytes()[dot.start] == b'.') {
+            break;
+        }
+        let next = &toks[i + 1];
+        if next.kind == SqlTokKind::Punct {
+            break;
+        }
+        leaf = sql_ident_name(&content[next.start..next.end]).to_string();
+        i += 2;
+    }
+    Some((leaf, i))
+}
+
+/// Replacement text for a matched column token, keeping quote style and unquoted upper-case style.
+fn sql_col_replacement(raw: &str, new_col: &str) -> String {
+    let t = raw.trim();
+    let unquoted = !(t.starts_with('"') || t.starts_with('`') || t.starts_with('['));
+    let all_upper = t.chars().any(|c| c.is_ascii_alphabetic()) && !t.chars().any(|c| c.is_ascii_lowercase());
+    if unquoted && all_upper { new_col.to_ascii_uppercase() } else { sql_quoted_like(raw, new_col) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_sql_col_repls(
+    content: &str,
+    toks: &[SqlTok],
+    start: usize,
+    end: usize,
+    old_col: &str,
+    new_col: &str,
+    skip_references: bool,
+    repls: &mut Vec<(usize, usize, String)>,
+) {
+    let mut i = start;
+    while i < end {
+        let t = &toks[i];
+        if t.kind == SqlTokKind::Punct {
+            i += 1;
+            continue;
+        }
+        let raw = &content[t.start..t.end];
+        let lower = raw.to_ascii_lowercase();
+        let prev_dot = i > 0 && toks[i - 1].kind == SqlTokKind::Punct && content.as_bytes()[toks[i - 1].start] == b'.';
+        if skip_references
+            && !prev_dot
+            && t.kind == SqlTokKind::Word
+            && lower == "references"
+            && let Some((_, after_name)) = sql_consume_table_name(content, toks, i + 1)
+        {
+            let mut ni = after_name;
+            if ni < end
+                && toks[ni].kind == SqlTokKind::Punct
+                && content.as_bytes()[toks[ni].start] == b'('
+                && let Some(close) = sql_paren_close(content, toks, ni)
+            {
+                ni = (close + 1).min(end);
+            }
+            i = ni.max(i + 1);
+            continue;
+        }
+        if !prev_dot && sql_ident_name(raw).eq_ignore_ascii_case(old_col) {
+            repls.push((t.start, t.end, sql_col_replacement(raw, new_col)));
+        }
+        i += 1;
+    }
+}
+
+/// Patch one CREATE statement (table definition or index) when it targets `table`.
+/// Returns the token index after the patched statement body when handled.
+fn patch_sql_create_column(
+    content: &str,
+    toks: &[SqlTok],
+    create: usize,
+    table: &str,
+    old_col: &str,
+    new_col: &str,
+    repls: &mut Vec<(usize, usize, String)>,
+) -> Option<usize> {
+    let mut j = create + 1;
+    let mut kind: Option<bool> = None; // Some(false) = table, Some(true) = index
+    while j < toks.len() {
+        let w = &toks[j];
+        if w.kind != SqlTokKind::Word {
+            break;
+        }
+        let wl = content[w.start..w.end].to_ascii_lowercase();
+        match wl.as_str() {
+            "or" | "replace" | "temporary" | "temp" | "global" | "local" | "unique" => j += 1,
+            "table" => {
+                kind = Some(false);
+                j += 1;
+                break;
+            }
+            "index" => {
+                kind = Some(true);
+                j += 1;
+                break;
+            }
+            _ => break,
+        }
+    }
+    match kind? {
+        false => {
+            while j < toks.len() && toks[j].kind == SqlTokKind::Word {
+                let wl = content[toks[j].start..toks[j].end].to_ascii_lowercase();
+                if matches!(wl.as_str(), "if" | "not" | "exists") {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let (name, open) = sql_consume_table_name(content, toks, j)?;
+            if !name.eq_ignore_ascii_case(table) {
+                return None;
+            }
+            let open_tok = toks.get(open)?;
+            if !(open_tok.kind == SqlTokKind::Punct && content.as_bytes()[open_tok.start] == b'(') {
+                return None;
+            }
+            let close = sql_paren_close(content, toks, open)?;
+            collect_sql_col_repls(content, toks, open + 1, close, old_col, new_col, true, repls);
+            Some(close + 1)
+        }
+        true => {
+            let mut k = j;
+            while k < toks.len() {
+                let tk = &toks[k];
+                if tk.kind == SqlTokKind::Punct {
+                    let c = content.as_bytes()[tk.start];
+                    if c == b';' || c == b'(' {
+                        break;
+                    }
+                    k += 1;
+                    continue;
+                }
+                if tk.kind == SqlTokKind::Word && content[tk.start..tk.end].eq_ignore_ascii_case("on") {
+                    let (name, open) = sql_consume_table_name(content, toks, k + 1)?;
+                    if !name.eq_ignore_ascii_case(table) {
+                        return None;
+                    }
+                    let open_tok = toks.get(open)?;
+                    if !(open_tok.kind == SqlTokKind::Punct && content.as_bytes()[open_tok.start] == b'(') {
+                        return None;
+                    }
+                    let close = sql_paren_close(content, toks, open)?;
+                    collect_sql_col_repls(content, toks, open + 1, close, old_col, new_col, false, repls);
+                    return Some(close + 1);
+                }
+                k += 1;
+            }
+            None
+        }
+    }
+}
+
+/// Replace a column name inside `CREATE TABLE <table> (...)`, in `CREATE INDEX ... ON <table>(...)`
+/// lists, and in `REFERENCES <table>(...)` targets across the schema. Comments, literals and
+/// other tables/statements stay untouched.
+fn patch_sql_column(content: &str, table: &str, old_col: &str, new_col: &str) -> String {
+    if old_col.is_empty() || old_col == new_col || table.is_empty() {
+        return content.to_string();
+    }
+    let toks = sql_tokens(content);
+    let mut repls: Vec<(usize, usize, String)> = Vec::new();
+
+    // Foreign keys that reference the renamed table's column follow the rename.
+    for (i, t) in toks.iter().enumerate() {
+        if t.kind != SqlTokKind::Word || !content[t.start..t.end].eq_ignore_ascii_case("references") {
+            continue;
+        }
+        let prev_dot = i > 0 && toks[i - 1].kind == SqlTokKind::Punct && content.as_bytes()[toks[i - 1].start] == b'.';
+        if prev_dot {
+            continue;
+        }
+        let Some((name, open)) = sql_consume_table_name(content, &toks, i + 1) else { continue };
+        if !name.eq_ignore_ascii_case(table) {
+            continue;
+        }
+        let open_ok =
+            toks.get(open).is_some_and(|x| x.kind == SqlTokKind::Punct && content.as_bytes()[x.start] == b'(');
+        if !open_ok {
+            continue;
+        }
+        let Some(close) = sql_paren_close(content, &toks, open) else { continue };
+        collect_sql_col_repls(content, &toks, open + 1, close, old_col, new_col, false, &mut repls);
+    }
+
+    let mut i = 0usize;
+    let mut stmt_start = true;
+    while i < toks.len() {
+        let t = &toks[i];
+        if t.kind == SqlTokKind::Punct {
+            stmt_start = content.as_bytes()[t.start] == b';';
+            i += 1;
+            continue;
+        }
+        let at_start = stmt_start;
+        stmt_start = false;
+        let is_word = t.kind == SqlTokKind::Word;
+        let lower = if is_word { content[t.start..t.end].to_ascii_lowercase() } else { String::new() };
+        if at_start
+            && lower == "create"
+            && let Some(next) = patch_sql_create_column(content, &toks, i, table, old_col, new_col, &mut repls)
+        {
+            i = next;
+            continue;
+        }
+        i += 1;
+    }
+
+    if repls.is_empty() {
+        return content.to_string();
+    }
+    repls.sort_by_key(|(s, _, _)| *s);
+    repls.dedup_by_key(|(s, _, _)| *s);
+    let mut out = String::with_capacity(content.len());
+    let mut cursor = 0usize;
+    for (s, e, new) in repls {
+        if s < cursor {
+            continue;
+        }
+        out.push_str(&content[cursor..s]);
+        out.push_str(&new);
+        cursor = e;
+    }
+    out.push_str(&content[cursor..]);
     out
 }
 
@@ -997,23 +2163,19 @@ fn find_annotation_at(line: &str, name: &str) -> Option<usize> {
     let mut i = 0usize;
     while i < b.len() {
         if b[i] == b'"' || b[i] == b'\'' {
-            let q = b[i];
-            i += 1;
-            while i < b.len() {
-                if b[i] == b'\\' {
-                    i = (i + 2).min(b.len());
-                    continue;
-                }
-                let ch = b[i];
-                i += 1;
-                if ch == q {
-                    break;
-                }
-            }
+            i = skip_java_literal(b, i);
             continue;
         }
         if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
             break;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < b.len() { i + 2 } else { b.len() };
+            continue;
         }
         if b[i] == b'@' {
             let after = i + 1;
@@ -1099,43 +2261,146 @@ fn first_quoted(s: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// Class-level `@RequestMapping` / `@Path` value in a controller source file, and whether it is JAX-RS.
-fn controller_class_mapping(lines: &[&str]) -> (Option<usize>, String, bool) {
-    for (i, line) in lines.iter().enumerate() {
-        let t = line.trim();
-        if t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") {
-            continue;
-        }
-        let declaration =
-            t.contains(" class ") || t.contains(" interface ") || t.contains(" record ") || t.contains(" enum ");
-        if declaration {
-            break;
-        }
-        if t.starts_with('@') {
-            if let Some(at) = find_annotation_at(t, "Path")
-                && let Some((a, b)) = first_quoted(&t[at..])
-            {
-                return (Some(i), t[at + a..at + b].to_string(), true);
-            }
-            if let Some(at) = find_annotation_at(t, "RequestMapping")
-                && let Some((a, b)) = first_quoted(&t[at..])
-            {
-                return (Some(i), t[at + a..at + b].to_string(), false);
-            }
+/// Path argument of one mapping annotation (`value`/`path` or positional), quotes stripped.
+fn annotation_path_value(ann: &str, name: &str) -> String {
+    let Some(at) = find_annotation_at(ann, name) else { return String::new() };
+    let after = at + 1 + name.len();
+    let rest = &ann[after..];
+    let ws: usize = rest.chars().take_while(|c| c.is_whitespace()).map(|c| c.len_utf8()).sum();
+    let trimmed = &rest[ws..];
+    if !trimmed.starts_with('(') {
+        return String::new();
+    }
+    let Some(close) = find_close_paren(trimmed, 0) else { return String::new() };
+    let inner = &trimmed[1..close];
+    for part in split_annotation_args(inner) {
+        let key = annotation_arg_key(&part);
+        if (matches!(key, Some("value") | Some("path")) || (key.is_none() && !part.trim_start().starts_with('@')))
+            && let Some((a, b)) = first_quoted(&part)
+        {
+            return part[a..b].to_string();
         }
     }
-    (None, String::new(), false)
+    String::new()
 }
 
-fn line_defines_method(line: &str, handler: &str) -> bool {
+/// Byte offset of a Java type declaration keyword (`class`, `interface`, `record`, `enum`)
+/// on a line, skipping string/char literals and comments. `@interface` is not treated as a class.
+fn class_decl_keyword_pos(line: &str) -> Option<usize> {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' => {
+                i = skip_java_literal(b, i);
+                continue;
+            }
+            b'/' if i + 1 < b.len() && b[i + 1] == b'/' => return None,
+            b'/' if i + 1 < b.len() && b[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+                continue;
+            }
+            _ => {}
+        }
+        if b[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'$') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            if matches!(word, "class" | "interface" | "record" | "enum")
+                && (start == 0 || !(b[start - 1].is_ascii_alphanumeric() || matches!(b[start - 1], b'_' | b'$' | b'@')))
+            {
+                let mut j = i;
+                while j < b.len() && (b[j] as char).is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < b.len() && (b[j].is_ascii_alphabetic() || matches!(b[j], b'_' | b'$')) {
+                    return Some(start);
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Class-level `@RequestMapping` / `@Path` value in a controller source file, and whether it is JAX-RS.
+/// `code_lines` has comments and literals masked for declaration lookup; `comment_lines` has only
+/// comments masked (annotation string values intact) for reading paths. Both preserve byte offsets.
+fn controller_class_mapping(code_lines: &[&str], comment_lines: &[&str]) -> (String, bool) {
+    let mut decl: Option<(usize, usize)> = None;
+    for (i, line) in code_lines.iter().enumerate() {
+        if let Some(pos) = class_decl_keyword_pos(line) {
+            decl = Some((i, pos));
+            break;
+        }
+    }
+    // Only the part before the class keyword can hold class-level annotations, so a one-line
+    // `public class C { @GetMapping(...) ... }` does not leak a method mapping into the base path.
+    let mut segments: Vec<&str> = Vec::new();
+    if let Some((ci, pos)) = decl {
+        segments.extend_from_slice(&comment_lines[..ci]);
+        let mut cut = pos.min(comment_lines[ci].len());
+        while cut > 0 && !comment_lines[ci].is_char_boundary(cut) {
+            cut -= 1;
+        }
+        segments.push(&comment_lines[ci][..cut]);
+    } else {
+        segments.extend_from_slice(comment_lines);
+    }
+    let region = segments.join("\n");
+    let mut off = 0usize;
+    for line in &segments {
+        let mut best: Option<(usize, &str)> = None;
+        for name in ["Path", "RequestMapping"] {
+            if let Some(p) = find_annotation_at(line, name)
+                && best.is_none_or(|(bp, _)| p < bp)
+            {
+                best = Some((p, name));
+            }
+        }
+        if let Some((p, name)) = best
+            && let Some((s, e)) = annotation_span_in_region(&region, off + p, name)
+        {
+            return (annotation_path_value(&region[s..e], name), name == "Path");
+        }
+        off += line.len() + 1;
+    }
+    (String::new(), false)
+}
+
+/// Byte offset of the `handler` method-name token on its declaration line.
+fn method_name_offset(line: &str, handler: &str) -> Option<usize> {
     let t = line.trim();
     if t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") {
-        return false;
+        return None;
     }
+    let lead = line.len() - line.trim_start().len();
     let b = t.as_bytes();
     let h = handler.as_bytes();
     let mut i = 0usize;
     while i + h.len() <= b.len() {
+        if b[i] == b'"' || b[i] == b'\'' {
+            i = skip_java_literal(b, i);
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            break;
+        }
+        if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < b.len() { i + 2 } else { b.len() };
+            continue;
+        }
         if &b[i..i + h.len()] == h
             && i > 0
             && !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$')
@@ -1147,22 +2412,43 @@ fn line_defines_method(line: &str, handler: &str) -> bool {
                     j += 1;
                 }
                 let pre = t[..i].trim_end();
-                if j < b.len()
-                    && b[j] == b'('
-                    && b[i - 1] != b'.'
-                    && !pre.is_empty()
+                let pre_ok = !pre.is_empty()
                     && !pre.ends_with('.')
-                    && pre != "return"
-                    && pre != "new"
-                    && pre != "throw"
-                {
-                    return true;
+                    && !pre.ends_with("->")
+                    && !matches!(
+                        pre,
+                        "return"
+                            | "new"
+                            | "throw"
+                            | "assert"
+                            | "if"
+                            | "while"
+                            | "for"
+                            | "switch"
+                            | "catch"
+                            | "synchronized"
+                            | "super"
+                            | "this"
+                            | "case"
+                            | "yield"
+                            | "else"
+                            | "do"
+                            | "try"
+                            | "instanceof"
+                    )
+                    && pre.chars().last().is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '>' | ']'));
+                if j < b.len() && b[j] == b'(' && pre_ok {
+                    return Some(lead + i);
                 }
             }
         }
         i += 1;
     }
-    false
+    None
+}
+
+fn line_defines_method(line: &str, handler: &str) -> bool {
+    method_name_offset(line, handler).is_some()
 }
 
 /// Byte span of an annotation token (with its argument list, possibly across lines) in `region`.
@@ -1183,9 +2469,13 @@ fn patch_endpoint_path(content: &str, handler: &str, old_path: &str, new_path: &
     let had_nl = content.ends_with('\n');
     let body = content.strip_suffix('\n').unwrap_or(content);
     let lines: Vec<&str> = body.split('\n').collect();
-    let method_line = lines.iter().position(|l| line_defines_method(l, handler))?;
-    let (_, prefix, class_jaxrs) = controller_class_mapping(&lines);
-    let is_jaxrs = class_jaxrs || content.contains("jakarta.ws.rs") || content.contains("javax.ws.rs");
+    let comment_masked = strip_java_comments(body);
+    let comment_lines: Vec<&str> = comment_masked.split('\n').collect();
+    let code_masked = strip_java_code(body);
+    let code_lines: Vec<&str> = code_masked.split('\n').collect();
+    let method_line = code_lines.iter().position(|l| line_defines_method(l, handler))?;
+    let (prefix, class_jaxrs) = controller_class_mapping(&code_lines, &comment_lines);
+    let is_jaxrs = class_jaxrs || comment_masked.contains("jakarta.ws.rs") || comment_masked.contains("javax.ws.rs");
     let base = {
         let p = prefix.trim().trim_end_matches('/');
         if p.is_empty() {
@@ -1213,12 +2503,15 @@ fn patch_endpoint_path(content: &str, handler: &str, old_path: &str, new_path: &
     let mut j = method_line;
     while j > 0 {
         j -= 1;
-        let t = lines[j].trim();
-        if t.is_empty() || t.starts_with("//") || t.starts_with('*') || t.starts_with("/*") || t.starts_with("*/") {
+        let t = code_lines[j].trim();
+        if t.is_empty() {
             continue;
         }
-        let (opens, closes) = paren_counts(lines[j]);
+        let (opens, closes) = paren_counts(code_lines[j]);
         let new_need = need + closes - opens;
+        if need == 0 && (t.ends_with('{') || t.ends_with('}') || t.ends_with(';')) {
+            break;
+        }
         if t.starts_with('@') && new_need <= 0 {
             region_start = j;
             need = 0;
@@ -1231,69 +2524,72 @@ fn patch_endpoint_path(content: &str, handler: &str, old_path: &str, new_path: &
         break;
     }
     let spring_names = ["GetMapping", "PostMapping", "PutMapping", "DeleteMapping", "PatchMapping", "RequestMapping"];
+    let region = lines[region_start..=method_line].join("\n");
+    let region_comment = comment_lines[region_start..=method_line].join("\n");
+    let last_idx = method_line - region_start;
     let mut path_span: Option<(usize, usize)> = None;
     let mut mapping_span: Option<(usize, usize, &'static str)> = None;
-    if region_start < method_line {
-        let region = lines[region_start..method_line].join("\n");
-        let mut off = 0usize;
-        for line in &lines[region_start..method_line] {
-            let t = line.trim();
-            if t.starts_with('@') {
-                if path_span.is_none()
-                    && let Some(p) = find_annotation_at(line, "Path")
-                    && let Some(span) = annotation_span_in_region(&region, off + p, "Path")
+    let mut off = 0usize;
+    for (idx, line) in comment_lines[region_start..=method_line].iter().enumerate() {
+        let limit = if idx == last_idx {
+            method_name_offset(code_lines[region_start + idx], handler).unwrap_or(line.len())
+        } else {
+            line.len()
+        };
+        let scan = &line[..limit];
+        if path_span.is_none()
+            && let Some(p) = find_annotation_at(scan, "Path")
+            && let Some(span) = annotation_span_in_region(&region_comment, off + p, "Path")
+        {
+            path_span = Some(span);
+        }
+        if mapping_span.is_none() {
+            for name in spring_names {
+                if let Some(p) = find_annotation_at(scan, name)
+                    && let Some((s, e)) = annotation_span_in_region(&region_comment, off + p, name)
                 {
-                    path_span = Some(span);
-                }
-                if mapping_span.is_none() {
-                    for name in spring_names {
-                        if let Some(p) = find_annotation_at(line, name)
-                            && let Some((s, e)) = annotation_span_in_region(&region, off + p, name)
-                        {
-                            mapping_span = Some((s, e, name));
-                            break;
-                        }
-                    }
+                    mapping_span = Some((s, e, name));
+                    break;
                 }
             }
-            off += line.len() + 1;
         }
-        if path_span.is_some() || mapping_span.is_some() {
-            let mut patched = region;
-            if let Some((ps, pe)) = path_span {
-                if new_sub.is_empty() {
-                    let line_start = patched[..ps].rfind('\n').map(|i| i + 1).unwrap_or(0);
-                    let line_end = patched[pe..].find('\n').map(|i| pe + i).unwrap_or(patched.len());
-                    if patched[line_start..ps].trim().is_empty() && patched[pe..line_end].trim().is_empty() {
-                        if line_end < patched.len() {
-                            patched = format!("{}{}", &patched[..line_start], &patched[line_end + 1..]);
-                        } else if line_start > 0 {
-                            patched.truncate(line_start - 1);
-                        } else {
-                            patched.clear();
-                        }
+        off += line.len() + 1;
+    }
+    if path_span.is_some() || mapping_span.is_some() {
+        let mut patched = region;
+        if let Some((ps, pe)) = path_span {
+            if new_sub.is_empty() {
+                let line_start = patched[..ps].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                let line_end = patched[pe..].find('\n').map(|i| pe + i).unwrap_or(patched.len());
+                if patched[line_start..ps].trim().is_empty() && patched[pe..line_end].trim().is_empty() {
+                    if line_end < patched.len() {
+                        patched = format!("{}{}", &patched[..line_start], &patched[line_end + 1..]);
+                    } else if line_start > 0 {
+                        patched.truncate(line_start - 1);
                     } else {
-                        patched = format!("{}{}", &patched[..ps], &patched[pe..]);
+                        patched.clear();
                     }
                 } else {
-                    let updated = rewrite_path_annotation(&patched[ps..pe], "Path", &new_sub)?;
-                    patched = format!("{}{}{}", &patched[..ps], updated, &patched[pe..]);
+                    patched = format!("{}{}", &patched[..ps], &patched[pe..]);
                 }
-            } else if let Some((ms, me, name)) = mapping_span {
-                let updated = rewrite_path_annotation(&patched[ms..me], name, &new_sub)?;
-                patched = format!("{}{}{}", &patched[..ms], updated, &patched[me..]);
+            } else {
+                let updated = rewrite_path_annotation(&patched[ps..pe], "Path", &new_sub)?;
+                patched = format!("{}{}{}", &patched[..ps], updated, &patched[pe..]);
             }
-            let mut out: Vec<String> = lines[..region_start].iter().map(|s| s.to_string()).collect();
-            if !patched.is_empty() {
-                out.extend(patched.split('\n').map(|s| s.to_string()));
-            }
-            out.extend(lines[method_line..].iter().map(|s| s.to_string()));
-            let mut result = out.join("\n");
-            if had_nl {
-                result.push('\n');
-            }
-            return Some(result);
+        } else if let Some((ms, me, name)) = mapping_span {
+            let updated = rewrite_path_annotation(&patched[ms..me], name, &new_sub)?;
+            patched = format!("{}{}{}", &patched[..ms], updated, &patched[me..]);
         }
+        let mut out: Vec<String> = lines[..region_start].iter().map(|s| s.to_string()).collect();
+        if !patched.is_empty() {
+            out.extend(patched.split('\n').map(|s| s.to_string()));
+        }
+        out.extend(lines[method_line + 1..].iter().map(|s| s.to_string()));
+        let mut result = out.join("\n");
+        if had_nl {
+            result.push('\n');
+        }
+        return Some(result);
     }
     if new_sub.is_empty() {
         return Some(content.to_string());
@@ -1645,26 +2941,46 @@ impl Javis {
             self.notice = outcome.error;
             return;
         }
-        let name = folder_name(&path);
-        let mut project = analyzer::analyze_project(id.clone(), name.clone(), path, "disk".into(), outcome.files);
+        // Store the path the scanner actually resolved (e.g. `~/…` expanded to an absolute path),
+        // so later source writes and run/stop checks target the same folder. The project id follows
+        // the resolved path too, so scanning the same folder via `~` and via its absolute path reuses one entry.
+        let resolved = if outcome.path.trim().is_empty() { path } else { outcome.path };
+        let canonical = analyzer::id_for_path(&resolved);
+        let name = folder_name(&resolved);
+        let mut project =
+            analyzer::analyze_project(canonical.clone(), name.clone(), resolved.clone(), "disk".into(), outcome.files);
         if project.description.contains("application ·") || project.description.is_empty() {
             project.description = format!(
                 "Local project · {} · {} · {} entities, {} endpoints",
                 project.framework, project.database, project.stats.entities, project.stats.endpoints
             );
         }
-        if let Some(pos) = self.projects.iter().position(|p| p.id == id) {
+        let existing = self
+            .projects
+            .iter()
+            .position(|p| p.id == canonical || p.id == id || (p.source == "disk" && p.path == resolved));
+        let was_active = existing.is_some_and(|pos| self.projects[pos].id == self.active) || self.active == id;
+        if let Some(pos) = existing {
             self.projects[pos] = project;
         } else {
             self.projects.push(project);
         }
-        self.active = id;
-        self.view = "overview".into();
-        self.selection = Selection::default();
-        self.search = String::new();
+        self.active = canonical;
+        if !was_active {
+            self.view = "overview".into();
+            self.selection = Selection::default();
+            self.search = String::new();
+        } else {
+            // Refreshing the open project keeps the current aspect view and any selection that still exists.
+            let p = self.project(&self.active).cloned().unwrap_or_default();
+            if !selection_valid(&p, &self.selection) {
+                self.selection = Selection::default();
+            }
+        }
         let p = self.project(&self.active).cloned().unwrap_or_default();
+        let verb = if existing.is_some() && was_active { "Refreshed" } else { "Loaded" };
         self.notice = format!(
-            "Loaded {name} — {} entities, {} beans, {} endpoints",
+            "{verb} {name} — {} entities, {} beans, {} endpoints",
             p.stats.entities, p.stats.beans, p.stats.endpoints
         );
     }
@@ -1723,6 +3039,7 @@ impl Javis {
             ensure!(old != new_name, "Already named {old}");
             ensure!(!proj.entities.iter().any(|e| e.name == new_name), "Another entity is already named {new_name}");
             let is_disk = proj.source == "disk";
+            ensure!(!is_disk || !proj.beans.iter().any(|b| b.name == new_name), "A bean is already named {new_name}");
             let old_file = proj.entities[eidx].file.clone();
             let new_file = if is_disk && old_file.ends_with(&format!("/{old}.java")) {
                 format!("{}/{new_name}.java", old_file.rsplit_once('/').map(|(d, _)| d).unwrap_or(""))
@@ -1730,6 +3047,10 @@ impl Javis {
                 old_file.clone()
             };
             let moving = new_file != old_file;
+            ensure!(
+                !moving || !proj.files.iter().any(|f| f.path == new_file),
+                "A source file already exists at {new_file}"
+            );
             // JPA derives an implicit table name from the entity class when @Table has no name.
             let entity_src = proj.files.iter().find(|f| f.path == old_file).map(|f| f.content.clone());
             let old_table = proj.entities[eidx].table.clone();
@@ -1747,18 +3068,22 @@ impl Javis {
                 for f in &mut proj.files {
                     if f.path.ends_with(".java") || f.path.ends_with(".sql") || f.path.ends_with(".xml") {
                         let mut replaced = f.content.clone();
-                        if f.path.ends_with(".sql")
-                            && let Some((old_t, new_t)) = &implicit_table_rename
-                        {
-                            replaced = replace_word(&replaced, old_t, new_t);
+                        if f.path.ends_with(".java") {
+                            replaced = replace_java_identifier(&replaced, &old, &new_name);
+                        } else if f.path.ends_with(".sql") {
+                            if let Some((old_t, new_t)) = &implicit_table_rename {
+                                replaced = patch_sql_table(&replaced, old_t, new_t);
+                            }
+                        } else if f.path.ends_with(".xml") {
+                            replaced = replace_word(&replaced, &old, &new_name);
                         }
-                        replaced = replace_word(&replaced, &old, &new_name);
                         let renamed = moving && f.path == old_file;
                         if renamed {
                             f.path = new_file.clone();
                         }
                         if replaced != f.content {
                             f.content = replaced.clone();
+                            sync_file_meta(f);
                             changes.push((f.path.clone(), replaced));
                         } else if renamed {
                             changes.push((f.path.clone(), f.content.clone()));
@@ -1766,6 +3091,7 @@ impl Javis {
                     }
                 }
             }
+            refresh_stats_loc(proj);
             let e = &mut proj.entities[eidx];
             e.name = new_name.clone();
             e.id = format!("entity:{new_name}");
@@ -1868,6 +3194,7 @@ impl Javis {
                     issue.title = replace_word(&issue.title, &old, &new_name);
                 }
             }
+            sync_renamed_type_in_model(proj, &old, &new_name);
             if let Some((old_t, new_t)) = &implicit_table_rename {
                 rename_table_in_flows(proj, old_t, new_t);
             }
@@ -1937,32 +3264,70 @@ impl Javis {
                 "Entity already has a field named {new_name}"
             );
             let old_col = proj.entities[eidx].fields[fidx].column.clone();
-            let new_col = if old_col == snake_case(&old) { snake_case(&new_name) } else { old_col.clone() };
+            let rel = proj.relations.iter().find(|r| r.from == entity_name && r.field == old).cloned();
+            let is_relation = rel.is_some();
+            let rel_has_column =
+                rel.as_ref().is_some_and(|r| r.kind == "ManyToOne" || (r.kind == "OneToOne" && r.owning));
+            let explicit_join = rel.as_ref().is_some_and(|r| !r.join_column.is_empty());
+            let new_col = if is_relation {
+                if rel_has_column && !explicit_join { format!("{}_id", snake_case(&new_name)) } else { old_col.clone() }
+            } else if old_col == snake_case(&old) {
+                snake_case(&new_name)
+            } else {
+                old_col.clone()
+            };
+            ensure!(
+                new_col == old_col
+                    || !proj.entities[eidx]
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .any(|(i, f)| i != fidx && f.column.eq_ignore_ascii_case(&new_col)),
+                "Entity {entity_name} already maps another field to column {new_col}"
+            );
+            let rename_sql_col =
+                if is_relation { rel_has_column && !explicit_join && old_col != new_col } else { old_col != new_col };
+            let inverse_fields: Vec<(String, String)> = proj
+                .relations
+                .iter()
+                .filter(|r| r.to == entity_name && r.mapped_by == old)
+                .filter_map(|r| {
+                    proj.entities.iter().find(|e| e.name == r.from).map(|e| (e.file.clone(), r.field.clone()))
+                })
+                .collect();
             let is_disk = proj.source == "disk";
             let mut changes = Vec::new();
             if is_disk {
                 for f in &mut proj.files {
-                    let replaced = if f.path == efile {
-                        let with_accessors = replace_field_accessors(&f.content, &old, &new_name);
-                        let mut replaced = replace_word(&with_accessors, &old, &new_name);
-                        if old_col == snake_case(&old) && new_col != old_col {
+                    let path = f.path.clone();
+                    let mut replaced = if f.path == efile {
+                        let with_accessors = replace_field_accessors(&f.content, &entity_name, &old, &new_name);
+                        let mut replaced = replace_field_identifiers(&with_accessors, &old, &new_name);
+                        if !is_relation && old_col == snake_case(&old) && new_col != old_col {
                             let quoted_col = format!("\"{new_col}\"");
                             replaced = patch_column_attr(&replaced, &new_name, "name", &quoted_col);
                         }
                         replaced
                     } else if f.path.ends_with(".java") {
-                        replace_field_accessors(&f.content, &old, &new_name)
-                    } else if f.path.ends_with(".sql") && old_col != new_col {
+                        replace_entity_accessors(&f.content, &entity_name, &old, &new_name)
+                    } else if f.path.ends_with(".sql") && rename_sql_col {
                         patch_sql_column(&f.content, &table_name, &old_col, &new_col)
                     } else {
                         f.content.clone()
                     };
+                    for (inv_file, inv_field) in &inverse_fields {
+                        if inv_file == &path {
+                            replaced = patch_mapped_by_field(&replaced, inv_field, &old, &new_name);
+                        }
+                    }
                     if replaced != f.content {
                         f.content = replaced.clone();
+                        sync_file_meta(f);
                         changes.push((f.path.clone(), replaced));
                     }
                 }
             }
+            refresh_stats_loc(proj);
             let f = &mut proj.entities[eidx].fields[fidx];
             f.name = new_name.clone();
             f.column = new_col.clone();
@@ -1985,11 +3350,13 @@ impl Javis {
                     r.mapped_by = new_name.clone();
                 }
             }
-            for t in &mut proj.tables {
-                if t.name == table_name
-                    && let Some(c) = t.columns.iter_mut().find(|c| c.name == old_col)
-                {
-                    c.name = new_col.clone();
+            if old_col != new_col {
+                for t in &mut proj.tables {
+                    if t.name == table_name
+                        && let Some(c) = t.columns.iter_mut().find(|c| c.name == old_col)
+                    {
+                        c.name = new_col.clone();
+                    }
                 }
             }
             if sel.kind == "field" && sel.id == format!("{entity_id}#{old}") {
@@ -2044,16 +3411,18 @@ impl Javis {
                     let replaced = if f.path == efile {
                         patch_table_name(&f.content, &new_table)
                     } else if f.path.ends_with(".sql") {
-                        replace_word(&f.content, &old_table, &new_table)
+                        patch_sql_table(&f.content, &old_table, &new_table)
                     } else {
                         f.content.clone()
                     };
                     if replaced != f.content {
                         f.content = replaced.clone();
+                        sync_file_meta(f);
                         changes.push((f.path.clone(), replaced));
                     }
                 }
             }
+            refresh_stats_loc(proj);
             proj.entities[eidx].table = new_table.clone();
             if let Some(t) = proj.tables.iter_mut().find(|t| t.name == old_table) {
                 t.name = new_table.clone();
@@ -2106,6 +3475,7 @@ impl Javis {
         {
             let Some(proj) = self.project_mut(&project_id) else { reject!("project not found") };
             let Some(eidx) = proj.entities.iter().position(|e| e.id == entity_id) else { reject!("entity not found") };
+            let entity_name = proj.entities[eidx].name.clone();
             let efile = proj.entities[eidx].file.clone();
             let table_name = proj.entities[eidx].table.clone();
             let Some(fidx) = proj.entities[eidx].fields.iter().position(|f| f.name == field_name) else {
@@ -2113,13 +3483,26 @@ impl Javis {
             };
             let old_col = proj.entities[eidx].fields[fidx].column.clone();
             ensure!(old_col != new_column, "Column is already named {old_col}");
+            if let Some(t) = proj.tables.iter().find(|t| t.name == table_name) {
+                ensure!(
+                    !t.columns.iter().any(|c| c.name != old_col && c.name.eq_ignore_ascii_case(&new_column)),
+                    "Table {table_name} already has a column named {new_column}"
+                );
+            }
+            let rel = proj.relations.iter().find(|r| r.from == entity_name && r.field == field_name).cloned();
+            let rel_has_column =
+                rel.as_ref().is_some_and(|r| r.kind == "ManyToOne" || (r.kind == "OneToOne" && r.owning));
+            if rel.is_some() && !rel_has_column {
+                reject!("Relation {field_name} has no column on {table_name} — rename the owning side instead");
+            }
             let is_disk = proj.source == "disk";
             let mut changes = Vec::new();
             let quoted_new = format!("\"{new_column}\"");
+            let ann_name = if rel.is_some() { "JoinColumn" } else { "Column" };
             if is_disk {
                 for f in &mut proj.files {
                     let replaced = if f.path == efile {
-                        patch_column_attr(&f.content, &field_name, "name", &quoted_new)
+                        patch_annotation_attr(&f.content, &field_name, ann_name, "name", &quoted_new)
                     } else if f.path.ends_with(".sql") {
                         patch_sql_column(&f.content, &table_name, &old_col, &new_column)
                     } else {
@@ -2127,11 +3510,16 @@ impl Javis {
                     };
                     if replaced != f.content {
                         f.content = replaced.clone();
+                        sync_file_meta(f);
                         changes.push((f.path.clone(), replaced));
                     }
                 }
             }
+            refresh_stats_loc(proj);
             proj.entities[eidx].fields[fidx].column = new_column.clone();
+            if let Some(r) = proj.relations.iter_mut().find(|r| r.from == entity_name && r.field == field_name) {
+                r.join_column = new_column.clone();
+            }
             if let Some(t) = proj.tables.iter_mut().find(|t| t.name == table_name)
                 && let Some(c) = t.columns.iter_mut().find(|c| c.name == old_col)
             {
@@ -2185,6 +3573,20 @@ impl Javis {
                 reject!("field not found")
             };
             let old_col = proj.entities[eidx].fields[fidx].column.clone();
+            let entity_name = proj.entities[eidx].name.clone();
+            let rel = proj.relations.iter().find(|r| r.from == entity_name && r.field == field_name).cloned();
+            let rel_has_column =
+                rel.as_ref().is_some_and(|r| r.kind == "ManyToOne" || (r.kind == "OneToOne" && r.owning));
+            match prop.as_str() {
+                "nullable" | "unique" if rel.is_some() && !rel_has_column => {
+                    reject!("Relation {field_name} is mapped by the owning side — edit constraints there")
+                }
+                "generated" if rel.is_some() => {
+                    reject!("Generated values apply to scalar fields, not relations")
+                }
+                "nullable" | "unique" | "generated" => {}
+                other => reject!("Unknown field property {other}"),
+            }
             let flag = value == "true";
             match prop.as_str() {
                 "nullable" => proj.entities[eidx].fields[fidx].nullable = flag,
@@ -2214,21 +3616,24 @@ impl Javis {
             let mut changes = Vec::new();
             if proj.source == "disk" {
                 let val = if flag { "true" } else { "false" };
+                let ann_name = if rel.is_some() { "JoinColumn" } else { "Column" };
                 for f in &mut proj.files {
                     if f.path != efile {
                         continue;
                     }
                     let replaced = match prop.as_str() {
-                        "nullable" | "unique" => patch_column_attr(&f.content, &field_name, &prop, val),
+                        "nullable" | "unique" => patch_annotation_attr(&f.content, &field_name, ann_name, &prop, val),
                         "generated" => patch_generated_attr(&f.content, &field_name, flag),
                         _ => f.content.clone(),
                     };
                     if replaced != f.content {
                         f.content = replaced.clone();
+                        sync_file_meta(f);
                         changes.push((f.path.clone(), replaced));
                     }
                 }
             }
+            refresh_stats_loc(proj);
             if changes.is_empty() {
                 msg = format!("{field_name}.{prop} = {value} in workspace");
             } else {
@@ -2291,12 +3696,14 @@ impl Javis {
                             reject!("Could not locate a route annotation to patch for {}", ep.handler);
                         }
                         f.content = replaced.clone();
+                        sync_file_meta(f);
                         changes.push((f.path.clone(), replaced));
                         patched_file = true;
                     }
                 }
                 ensure!(patched_file, "Endpoint source file {} was not found", ep.file);
             }
+            refresh_stats_loc(proj);
             let new_id = format!("endpoint:{}:{}:{}#{}", ep.method, new_path, ep.controller, ep.handler);
             let old_flow_id = format!("flow:{}", ep.id);
             let new_flow_id = format!("flow:{}", new_id);
@@ -2371,6 +3778,10 @@ impl Javis {
             ensure!(old != new_name, "Already named {old}");
             ensure!(!proj.beans.iter().any(|b| b.name == new_name), "Another bean is already named {new_name}");
             let is_disk = proj.source == "disk";
+            ensure!(
+                !is_disk || !proj.entities.iter().any(|e| e.name == new_name),
+                "An entity is already named {new_name}"
+            );
             let old_file = proj.beans[bidx].file.clone();
             let new_file = if is_disk && old_file.ends_with(&format!("/{old}.java")) {
                 format!("{}/{new_name}.java", old_file.rsplit_once('/').map(|(d, _)| d).unwrap_or(""))
@@ -2378,6 +3789,10 @@ impl Javis {
                 old_file.clone()
             };
             let moving = new_file != old_file;
+            ensure!(
+                !moving || !proj.files.iter().any(|f| f.path == new_file),
+                "A source file already exists at {new_file}"
+            );
             let mut moves: Vec<(String, String)> = Vec::new();
             if moving {
                 moves.push((old_file.clone(), new_file.clone()));
@@ -2386,13 +3801,18 @@ impl Javis {
             if is_disk {
                 for f in &mut proj.files {
                     if f.path.ends_with(".java") || f.path.ends_with(".xml") {
-                        let replaced = replace_word(&f.content, &old, &new_name);
+                        let replaced = if f.path.ends_with(".java") {
+                            replace_java_identifier(&f.content, &old, &new_name)
+                        } else {
+                            replace_word(&f.content, &old, &new_name)
+                        };
                         let renamed = moving && f.path == old_file;
                         if renamed {
                             f.path = new_file.clone();
                         }
                         if replaced != f.content {
                             f.content = replaced.clone();
+                            sync_file_meta(f);
                             changes.push((f.path.clone(), replaced));
                         } else if renamed {
                             changes.push((f.path.clone(), f.content.clone()));
@@ -2400,6 +3820,7 @@ impl Javis {
                     }
                 }
             }
+            refresh_stats_loc(proj);
             proj.beans[bidx].name = new_name.clone();
             proj.beans[bidx].id = format!("bean:{new_name}");
             if moving {
@@ -2460,6 +3881,7 @@ impl Javis {
                     issue.title = replace_word(&issue.title, &old, &new_name);
                 }
             }
+            sync_renamed_type_in_model(proj, &old, &new_name);
             if sel.kind == "bean" && sel.id == bean_id {
                 sel.id = format!("bean:{new_name}");
             }
@@ -2501,11 +3923,36 @@ impl Javis {
             let file = proj.configs[cidx].file.clone();
             let new_value = new_value.trim().to_string();
             ensure!(!new_value.is_empty(), "Value cannot be empty");
+            let category = proj.configs[cidx].category.clone();
             proj.configs[cidx].value = new_value.clone();
-            if key.to_lowercase().contains("datasource.url") {
+            let key_lower = key.to_ascii_lowercase();
+            if category == "datasource" && (key_lower.contains("url") || key_lower.contains("jndi")) {
                 proj.db_url = new_value.clone();
             }
-            if key.eq_ignore_ascii_case("server.port") {
+            if category == "datasource" || key_lower.contains("dialect") || key_lower.contains("database-platform") {
+                let (db, _) = analyzer::detect_database(&proj.configs);
+                if !db.is_empty() && db != proj.database {
+                    let old_db = proj.database.clone();
+                    proj.database = db.clone();
+                    let mut seen_new = false;
+                    proj.tags.retain(|t| {
+                        if t == &old_db {
+                            return false;
+                        }
+                        if t == &db {
+                            if seen_new {
+                                return false;
+                            }
+                            seen_new = true;
+                        }
+                        true
+                    });
+                    if !seen_new {
+                        proj.tags.push(db);
+                    }
+                }
+            }
+            if key.eq_ignore_ascii_case("server.port") || key.eq_ignore_ascii_case("quarkus.http.port") {
                 proj.server_port = new_value.clone();
             }
             let is_disk = proj.source == "disk";
@@ -2516,11 +3963,13 @@ impl Javis {
                         let replaced = patch_config_value(&f.content, &key, &new_value);
                         if replaced != f.content {
                             f.content = replaced.clone();
+                            sync_file_meta(f);
                             changes.push((f.path.clone(), replaced));
                         }
                     }
                 }
             }
+            refresh_stats_loc(proj);
             if !changes.is_empty() {
                 let root = proj.path.clone();
                 let key_c = key.clone();
@@ -3183,6 +4632,15 @@ mod tests {
                 || props.contains("server.port: 9091"),
             "props: {props}"
         );
+        let ds = p.configs.iter().find(|c| c.key == "spring.datasource.url").unwrap().clone();
+        h.update_config(p.id.clone(), ds.id.clone(), "jdbc:postgresql://localhost/shop_v2".into()).unwrap();
+        t.settle();
+        assert_eq!(
+            h.state().projects.iter().find(|x| x.id == p.id).unwrap().db_url,
+            "jdbc:postgresql://localhost/shop_v2"
+        );
+        let props = std::fs::read_to_string(root.join("src/main/resources/application.properties")).unwrap();
+        assert!(props.contains("jdbc:postgresql://localhost/shop_v2"), "props: {props}");
         assert!(
             h.state().notice.contains("Saved") || h.state().notice.contains("Updated"),
             "notice {}",
@@ -3483,6 +4941,72 @@ mod tests {
         let ma = patch_endpoint_path(array_spring, "create", "/api/old", "/api/new").unwrap();
         assert!(ma.contains("@PostMapping(\"/new\")"), "{ma}");
         assert!(!ma.contains("/legacy") && !ma.contains("/old"), "{ma}");
+        let inline_spring = "@RestController\n@RequestMapping(produces = \"application/json\", value = \"/api\")\npublic class C {\n    @GetMapping(\"/old\") public String one() { return \"\"; }\n    @PostMapping(path = \"/new\") public String two() { return \"\"; }\n}\n";
+        let il1 = patch_endpoint_path(inline_spring, "one", "/api/old", "/api/uno").unwrap();
+        assert!(il1.contains("@GetMapping(\"/uno\") public String one()"), "{il1}");
+        let il2 = patch_endpoint_path(inline_spring, "two", "/api/new", "/api/dos").unwrap();
+        assert!(il2.contains("@PostMapping(path = \"/dos\") public String two()"), "{il2}");
+        assert!(patch_endpoint_path(inline_spring, "one", "/api/old", "/v2/uno").is_none());
+        let inline_jaxrs = "import jakarta.ws.rs.*;\n@Path(\"/claims\")\npublic class R {\n    @GET @Path(\"/{id}\") public Claim get() { return null; }\n    @GET @Path(\"/list\") public List<Claim> list() { return null; }\n}\n";
+        let ij = patch_endpoint_path(inline_jaxrs, "get", "/claims/{id}", "/claims/{cid}").unwrap();
+        assert!(ij.contains("@GET @Path(\"/{cid}\") public Claim get()"), "{ij}");
+        assert!(ij.contains("@GET @Path(\"/list\") public List<Claim> list()"), "other endpoint untouched: {ij}");
+        let inline_class = "@RestController @RequestMapping(\"/api\") public class C { @GetMapping(\"/x\") public String x() { return \"\"; } }\n";
+        let ic = patch_endpoint_path(inline_class, "x", "/api/x", "/api/y").unwrap();
+        assert!(ic.contains("@RequestMapping(\"/api\")") && ic.contains("@GetMapping(\"/y\")"), "{ic}");
+        assert!(
+            patch_endpoint_path(inline_class, "x", "/api/x", "/v2/y").is_none(),
+            "inline class-level mapping still bounds the route"
+        );
+        let no_base = "@RestController public class D { @GetMapping(\"/x\") public String x() { return \"\"; } }\n";
+        let nb = patch_endpoint_path(no_base, "x", "/x", "/v2/x").unwrap();
+        assert!(nb.contains("@GetMapping(\"/v2/x\")"), "class-body mapping is not a base path: {nb}");
+        let javadoc = "import org.springframework.web.bind.annotation.*;\n/**\n * This class handles orders.\n * Use list() for the listing.\n */\n@RestController\n@RequestMapping(\"/orders\")\npublic class OrderController {\n    @GetMapping(\"/list\")\n    public String list() { return \"\"; }\n}\n";
+        let jp = patch_endpoint_path(javadoc, "list", "/orders/list", "/orders/all").unwrap();
+        assert!(jp.contains("@RequestMapping(\"/orders\")"), "{jp}");
+        assert!(jp.contains("@GetMapping(\"/all\")"), "comments must not hide the class base path: {jp}");
+        assert!(patch_endpoint_path(javadoc, "list", "/orders/list", "/other/all").is_none());
+        let call_before = "import jakarta.ws.rs.*;\n@Path(\"/items\")\npublic class ItemResource {\n    /*\n       wrap(list(\"z\")) is only docs\n    */\n    @GET\n    @Path(\"/helper\")\n    public String helper() {\n        return wrap(list(\"x\"));\n    }\n    @GET\n    @Path(\"/list\")\n    public String list(String q) { return q; }\n}\n";
+        let cb = patch_endpoint_path(call_before, "list", "/items/list", "/items/all").unwrap();
+        assert!(cb.contains("@Path(\"/helper\")"), "{cb}");
+        assert!(cb.contains("@Path(\"/all\")\n    public String list(String q)"), "{cb}");
+        assert!(cb.contains("return wrap(list(\"x\"));"), "call sites must stay untouched: {cb}");
+        assert!(cb.contains("       wrap(list(\"z\")) is only docs"), "comment text preserved: {cb}");
+    }
+
+    #[test]
+    fn sql_column_patch_precise_across_statements_and_refs() {
+        let multi = "CREATE TABLE item (id BIGINT, name VARCHAR(20)); CREATE TABLE other (id BIGINT, name VARCHAR(20));\nCREATE INDEX idx ON item(name, id);\n";
+        let pm = patch_sql_column(multi, "item", "id", "item_id");
+        assert!(
+            pm.contains(
+                "CREATE TABLE item (item_id BIGINT, name VARCHAR(20)); CREATE TABLE other (id BIGINT, name VARCHAR(20));"
+            ),
+            "{pm}"
+        );
+        assert!(pm.contains("CREATE INDEX idx ON item(name, item_id);"), "{pm}");
+
+        let comments = "CREATE TABLE item (\n  id BIGINT, /* id */\n  note VARCHAR(20) DEFAULT 'id'\n); -- id\n";
+        let pc = patch_sql_column(comments, "item", "id", "pk");
+        assert!(pc.contains("  pk BIGINT, /* id */"), "{pc}");
+        assert!(pc.contains("note VARCHAR(20) DEFAULT 'id'"), "{pc}");
+        assert!(pc.contains("-- id"), "{pc}");
+
+        let upper = "CREATE TABLE ITEM (ID BIGINT, NAME VARCHAR(20));\n";
+        let pu = patch_sql_column(upper, "item", "id", "item_id");
+        assert!(pu.contains("CREATE TABLE ITEM (ITEM_ID BIGINT, NAME VARCHAR(20))"), "{pu}");
+
+        let quoted = "CREATE TABLE public.\"item\" (\"id\" BIGINT PRIMARY KEY);\nCREATE TABLE line (item_id BIGINT REFERENCES public.\"item\"(\"id\"));\n";
+        let pq = patch_sql_column(quoted, "item", "id", "item_id");
+        assert!(pq.contains("CREATE TABLE public.\"item\" (\"item_id\" BIGINT PRIMARY KEY)"), "{pq}");
+        assert!(pq.contains("REFERENCES public.\"item\"(\"item_id\")"), "{pq}");
+
+        let fk = "CREATE TABLE account (id BIGINT PRIMARY KEY);\nCREATE TABLE entry (id BIGINT PRIMARY KEY, account_id BIGINT REFERENCES account(id));\nALTER TABLE entry ADD CONSTRAINT fk FOREIGN KEY (account_id) REFERENCES public.account(id);\n";
+        let pf = patch_sql_column(fk, "account", "id", "account_id");
+        assert!(pf.contains("CREATE TABLE account (account_id BIGINT PRIMARY KEY)"), "{pf}");
+        assert!(pf.contains("account_id BIGINT REFERENCES account(account_id)"), "{pf}");
+        assert!(pf.contains("REFERENCES public.account(account_id)"), "{pf}");
+        assert!(pf.contains("CREATE TABLE entry (id BIGINT PRIMARY KEY, account_id BIGINT REFERENCES"), "{pf}");
     }
 
     #[test]
@@ -3501,6 +5025,43 @@ mod tests {
         let other = h.state().projects[1].id.clone();
         h.health_checked(other, "healthy · localhost:9000 accepting connections".into()).unwrap();
         assert!(h.state().run_status.starts_with("running · pid 4242 · unreachable"));
+    }
+
+    #[test]
+    fn update_config_syncs_suffixed_datasource_url_keys() {
+        let dir = std::env::temp_dir().join(format!("javis-quarkus-config-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("quarkus-shop");
+        std::fs::create_dir_all(root.join("src/main/resources")).unwrap();
+        std::fs::write(
+            root.join("pom.xml"),
+            r#"<project><artifactId>quarkus-shop</artifactId><dependencies><dependency><groupId>io.quarkus</groupId><artifactId>quarkus-rest</artifactId></dependency></dependencies></project>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main/resources/application.properties"),
+            "quarkus.datasource.jdbc.url=jdbc:postgresql://localhost/original\nquarkus.http.port=8085\n",
+        )
+        .unwrap();
+        let mut t = TestCells::new();
+        let h = t.cell::<Javis>();
+        h.boot().unwrap();
+        h.scan_path(root.to_string_lossy().into_owned()).unwrap();
+        t.settle();
+        let p = h.state().projects.iter().find(|x| x.source == "disk").unwrap().clone();
+        assert_eq!(p.db_url, "jdbc:postgresql://localhost/original");
+        let cfg = p.configs.iter().find(|c| c.key == "quarkus.datasource.jdbc.url").unwrap().clone();
+        h.update_config(p.id.clone(), cfg.id.clone(), "jdbc:postgresql://localhost/renamed".into()).unwrap();
+        t.settle();
+        let p2 = h.state().projects.iter().find(|x| x.id == p.id).unwrap().clone();
+        assert_eq!(p2.db_url, "jdbc:postgresql://localhost/renamed");
+        let props = std::fs::read_to_string(root.join("src/main/resources/application.properties")).unwrap();
+        assert!(
+            props.contains("quarkus.datasource.jdbc.url=jdbc:postgresql://localhost/renamed")
+                || props.contains("quarkus.datasource.jdbc.url= jdbc:postgresql://localhost/renamed"),
+            "{props}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3525,6 +5086,12 @@ mod tests {
         assert!(pp.contains("server.port=9091") || pp.contains("server.port= 9091"), "{pp}");
         let pu = patch_config_value(props, "spring.datasource.url", "jdbc:new");
         assert!(pu.contains("spring.datasource.url = jdbc:new"), "{pu}");
+        let crlf = "server.port=8080\r\nspring.datasource.url=jdbc:old\r\n";
+        let pcrlf = patch_config_value(crlf, "server.port", "9091");
+        assert_eq!(pcrlf, "server.port=9091\r\nspring.datasource.url=jdbc:old\r\n");
+        let colon_props = "server.port:9095\nfoo.bar:baz\n";
+        assert!(patch_config_value(colon_props, "server.port", "9096").contains("server.port: 9096"));
+        assert!(patch_config_value(colon_props, "foo.bar", "qux").contains("foo.bar: qux"));
         let xml = "<properties><property name=\"hibernate.dialect\" value=\"old\"/></properties>";
         assert!(patch_config_value(xml, "hibernate.dialect", "new").contains("value=\"new\""));
         let persistence = "<persistence-unit><jta-data-source>java:/OldDS</jta-data-source><properties><property name=\"hibernate.dialect\" value=\"old\"/></properties></persistence-unit>";
@@ -3533,6 +5100,72 @@ mod tests {
         let pp2 = patch_config_value(persistence, "hibernate.dialect", "new");
         assert!(pp2.contains("<jta-data-source>java:/OldDS</jta-data-source>"), "{pp2}");
         assert!(pp2.contains("value=\"new\""), "{pp2}");
+        let flexible = "<persistence-unit><properties><property value='old' name = \"hibernate.dialect\"/></properties></persistence-unit>";
+        let pf = patch_config_value(flexible, "hibernate.dialect", "org.hibernate.dialect.MySQLDialect");
+        assert!(pf.contains("value='org.hibernate.dialect.MySQLDialect'"), "{pf}");
+        assert!(pf.contains("name = \"hibernate.dialect\""), "{pf}");
+        let escaped =
+            patch_config_value("<properties><property name=\"x\" value=\"old\"/></properties>", "x", "a&b<c>\"d\"");
+        assert!(escaped.contains("value=\"a&amp;b&lt;c&gt;&quot;d&quot;\""), "{escaped}");
+        let untouched = patch_config_value(flexible, "other.key", "v");
+        assert_eq!(untouched, flexible);
+    }
+
+    #[test]
+    fn field_and_table_patches_skip_comments_locals_and_constant_names() {
+        let tricky = "@Entity\n@Table(name = \"item\")\npublic class Item {\n    void log() {\n        int id = 1;\n        String label = \"id;\";\n    }\n    /*\n       @Column(name = \"fake\")\n       hidden comment id;\n    */\n    @Column(name = \"real\")\n    private String id;\n    private String name;\n}\n";
+        let patched = patch_column_attr(tricky, "id", "nullable", "false");
+        assert!(patched.contains("@Column(name = \"real\", nullable = false)\n    private String id;"), "{patched}");
+        assert!(patched.contains("        int id = 1;"), "local untouched: {patched}");
+        assert!(patched.contains("String label = \"id;\";"), "literal untouched: {patched}");
+        assert!(patched.contains("       @Column(name = \"fake\")"), "comment untouched: {patched}");
+        let missing = patch_column_attr(tricky, "name", "nullable", "false");
+        assert!(missing.contains("    @Column(nullable = false)\n    private String name;"), "{missing}");
+        assert!(missing.contains("@Column(name = \"real\")"), "other field annotation untouched: {missing}");
+
+        let table_const =
+            "@Entity\n/*\n@Table(name = \"decoy\")\n*/\n@Table(name = TABLE_NAME)\npublic class Item {}\n";
+        let tp = patch_table_name(table_const, "catalog_item");
+        assert_eq!(tp.matches("name = \"catalog_item\"").count(), 1, "{tp}");
+        assert!(tp.contains("@Table(name = \"catalog_item\")"), "{tp}");
+        assert!(tp.contains("@Table(name = \"decoy\")"), "comment decoy untouched: {tp}");
+        assert!(!tp.contains("TABLE_NAME"), "{tp}");
+        assert!(table_annotation_has_name(table_const), "constant name is still a name");
+        let comment_only =
+            "/*\n@Table(name = \"decoy\")\n*/\n@Entity\n@Table(schema = \"bank\")\npublic class Item {}\n";
+        assert!(!table_annotation_has_name(comment_only));
+    }
+
+    #[test]
+    fn entity_accessor_rename_ignores_containers_and_nested_constructors() {
+        let svc = "class S {\n    List<Item> items;\n    void a() {\n        items.getCode();\n        var dto = mapper.toDto(new Item());\n        dto.getCode();\n        var cast = (Item) load();\n        cast.getCode();\n        var fresh = new Item<>();\n        fresh.getCode();\n    }\n    void b(Item item) { item.getCode(); }\n}\n";
+        let renamed = replace_entity_accessors(svc, "Item", "code", "sku");
+        assert!(renamed.contains("items.getCode()"), "container receiver kept: {renamed}");
+        assert!(renamed.contains("dto.getCode()"), "non-entity var result kept: {renamed}");
+        assert!(renamed.contains("cast.getSku()"), "cast var renamed: {renamed}");
+        assert!(renamed.contains("fresh.getSku()"), "new Entity var renamed: {renamed}");
+        assert!(renamed.contains("item.getSku()"), "parameter renamed: {renamed}");
+    }
+
+    #[test]
+    fn config_patch_handles_comments_property_forms_and_xml_comment_decoys() {
+        let yaml = "server:\n  port: 8081 # keep note\n";
+        let py = patch_config_value(yaml, "server.port", "9090");
+        assert!(py.contains("  port: 9090 # keep note"), "{py}");
+        let yaml_quoted = "server:\n  port: 8081 # keep # hash\n";
+        assert!(patch_config_value(yaml_quoted, "server.port", "9090").contains("  port: 9090 # keep # hash"));
+        let props = "server.port 8080\nfeature.flag\nmy\\ key = old\n";
+        assert!(patch_config_value(props, "server.port", "9091").contains("server.port 9091"));
+        assert!(patch_config_value(props, "feature.flag", "true").contains("feature.flag=true"));
+        assert!(patch_config_value(props, "my\\ key", "new").contains("my\\ key = new"));
+        let props_comment = "# <property name=\"x\" value=\"old\"/>\nserver.port=8080\n";
+        let pc = patch_config_value(props_comment, "server.port", "9091");
+        assert!(pc.contains("server.port=9091"), "{pc}");
+        let xml = "<!-- <property name=\"x\" value=\"old\"/> -->\n<persistence><properties><property name=\"x\" value=\"old\"/></properties></persistence>";
+        let px = patch_config_value(xml, "x", "new");
+        assert!(px.contains("<!-- <property name=\"x\" value=\"old\"/> -->"), "commented property stays: {px}");
+        assert_eq!(px.matches("value=\"new\"").count(), 1, "{px}");
+        assert_eq!(px.matches("value=\"old\"").count(), 1, "{px}");
     }
 
     #[test]
@@ -3621,11 +5254,173 @@ mod tests {
             "{po}"
         );
         let accessor = "class A { String getEndToEndId() { return x; } void setEndToEndId(String v) {} }";
-        let renamed = replace_field_accessors(accessor, "endToEndId", "paymentRef");
+        let renamed = replace_field_accessors(accessor, "A", "endToEndId", "paymentRef");
         assert!(renamed.contains("getPaymentRef()"), "{renamed}");
         assert!(renamed.contains("setPaymentRef(String v)"), "{renamed}");
-        let bool_renamed = replace_field_accessors("boolean isReady() { return ready; }", "ready", "active");
+        let bool_renamed = replace_field_accessors("boolean isReady() { return ready; }", "A", "ready", "active");
         assert!(bool_renamed.contains("isActive()"), "{bool_renamed}");
+        let comment_kept =
+            replace_field_accessors("// getOld()\nString getOld() { return \"getOld\"; }", "A", "old", "new");
+        assert!(comment_kept.contains("// getOld()"), "{comment_kept}");
+        assert!(comment_kept.contains("String getNew() { return \"getOld\"; }"), "{comment_kept}");
+        let self_calls = "class A {\n    String getCode() { return this.code; }\n    String other(Other other) { return other.getCode() + this.getCode() + getCode(); }\n    Object ref = A::getCode;\n    Object foreign = Other::getCode;\n}\n";
+        let self_renamed = replace_field_accessors(self_calls, "A", "code", "sku");
+        assert!(self_renamed.contains("String getSku()"), "{self_renamed}");
+        assert!(self_renamed.contains("other.getCode()"), "{self_renamed}");
+        assert!(self_renamed.contains("this.getSku()"), "{self_renamed}");
+        assert!(self_renamed.contains("+ getSku()"), "{self_renamed}");
+        assert!(self_renamed.contains("A::getSku"), "{self_renamed}");
+        assert!(self_renamed.contains("Other::getCode"), "{self_renamed}");
+        let sql_tbl = "-- rename accounts table\nCREATE TABLE IF NOT EXISTS public.accounts (id BIGINT PRIMARY KEY, accounts VARCHAR(20) DEFAULT 'accounts');\nCREATE TABLE other (id BIGINT, accounts_id BIGINT REFERENCES accounts(id));\nCREATE INDEX idx ON accounts(accounts);\nINSERT INTO accounts (id) VALUES (1);\n";
+        let renamed_sql = patch_sql_table(sql_tbl, "accounts", "ledger");
+        assert!(renamed_sql.contains("-- rename accounts table"), "comment untouched: {renamed_sql}");
+        assert!(renamed_sql.contains("CREATE TABLE IF NOT EXISTS public.ledger"), "{renamed_sql}");
+        assert!(
+            renamed_sql.contains("accounts VARCHAR(20) DEFAULT 'accounts'"),
+            "column/string untouched: {renamed_sql}"
+        );
+        assert!(renamed_sql.contains("REFERENCES ledger(id)"), "{renamed_sql}");
+        assert!(renamed_sql.contains("CREATE INDEX idx ON ledger(accounts)"), "{renamed_sql}");
+        assert!(renamed_sql.contains("INSERT INTO ledger (id)"), "{renamed_sql}");
+        let quoted_sql = "CREATE TABLE \"accounts\" (id BIGINT);\nALTER TABLE \"accounts\" ADD CONSTRAINT fk FOREIGN KEY (id) REFERENCES `accounts`(id);\n";
+        let quoted_renamed = patch_sql_table(quoted_sql, "accounts", "ledger");
+        assert!(quoted_renamed.contains("CREATE TABLE \"ledger\""), "{quoted_renamed}");
+        assert!(quoted_renamed.contains("ALTER TABLE \"ledger\""), "{quoted_renamed}");
+        assert!(quoted_renamed.contains("REFERENCES `ledger`(id)"), "{quoted_renamed}");
+        let doc = "class A {\n    /* @Column(name = \"decoy\") */\n    private String x;\n}\n";
+        let pd = patch_column_attr(doc, "x", "nullable", "false");
+        assert!(pd.contains("/* @Column(name = \"decoy\") */"), "{pd}");
+        assert!(pd.contains("@Column(nullable = false)\n    private String x;"), "{pd}");
+        let rel_src = "class Item {\n    @ManyToOne\n    private Owner owner;\n}\n";
+        let r1 = patch_annotation_attr(rel_src, "owner", "JoinColumn", "name", "\"owner_id\"");
+        assert!(r1.contains("@JoinColumn(name = \"owner_id\")\n    private Owner owner;"), "{r1}");
+        let has = "class Item {\n    @JoinColumn(name = \"old_id\")\n    @ManyToOne\n    private Owner owner;\n}\n";
+        let r2 = patch_annotation_attr(has, "owner", "JoinColumn", "name", "\"new_id\"");
+        assert!(r2.contains("@JoinColumn(name = \"new_id\")"), "{r2}");
+        assert_eq!(r2.matches("@JoinColumn").count(), 1, "{r2}");
+        let field_src = "// old stays\nclass A {\n    @Column(name = \"old\")\n    private String old;\n    String getOld() { return this.old; }\n    void setOld(String v) { old = other.old; /* old */ }\n}\n";
+        let field_renamed = replace_field_identifiers(field_src, "old", "fresh");
+        assert!(field_renamed.contains("// old stays"), "{field_renamed}");
+        assert!(field_renamed.contains("@Column(name = \"old\")"), "{field_renamed}");
+        assert!(field_renamed.contains("private String fresh;"), "{field_renamed}");
+        assert!(field_renamed.contains("return this.fresh;"), "{field_renamed}");
+        assert!(field_renamed.contains("fresh = other.old;"), "{field_renamed}");
+        assert!(field_renamed.contains("/* old */"), "{field_renamed}");
+        let named = "class A {\n    @Column(name = \"name\", nullable = false)\n    private String name;\n}\n";
+        let key_kept = replace_field_identifiers(named, "name", "title");
+        assert!(key_kept.contains("@Column(name = \"name\", nullable = false)"), "{key_kept}");
+        assert!(key_kept.contains("private String title;"), "{key_kept}");
+        let svc = "class S {\n    String a(Item item, Other other) { return item.getCode() + other.getCode() + helper.getCode(); }\n    void b(Item item) { item.setCode(\"x\"); }\n    Object f = Item::getCode;\n}\n";
+        let svc_renamed = replace_entity_accessors(svc, "Item", "code", "sku");
+        assert!(svc_renamed.contains("item.getSku()"), "{svc_renamed}");
+        assert!(svc_renamed.contains("item.setSku("), "{svc_renamed}");
+        assert!(svc_renamed.contains("Item::getSku"), "{svc_renamed}");
+        assert!(svc_renamed.contains("other.getCode()"), "{svc_renamed}");
+        assert!(svc_renamed.contains("helper.getCode()"), "{svc_renamed}");
+        let var_svc = "class S {\n    void a() { var item = new Item(); item.setCode(\"x\"); }\n    void b() { com.acme.Item order = (com.acme.Item) load(); order.setCode(\"y\"); Order::getCode(); }\n    Object f(Item item) { return item::getCode; }\n}\n";
+        let var_renamed = replace_entity_accessors(var_svc, "Item", "code", "sku");
+        assert!(var_renamed.contains("item.setSku("), "var local: {var_renamed}");
+        assert!(var_renamed.contains("order.setSku("), "qualified local: {var_renamed}");
+        assert!(var_renamed.contains("Order::getCode"), "foreign type ref kept: {var_renamed}");
+        assert!(var_renamed.contains("item::getSku"), "variable method ref: {var_renamed}");
+        let cls = "// Customer\n@Entity @Table(name = \"Customer\") public class Customer { String s = \"Customer\"; Customer next; }";
+        let cls_renamed = replace_java_identifier(cls, "Customer", "Client");
+        assert!(cls_renamed.contains("// Customer"), "{cls_renamed}");
+        assert!(cls_renamed.contains("@Table(name = \"Customer\")"), "{cls_renamed}");
+        assert!(cls_renamed.contains("\"Customer\""), "{cls_renamed}");
+        assert!(cls_renamed.contains("public class Client"), "{cls_renamed}");
+        assert!(cls_renamed.contains("Client next;"), "{cls_renamed}");
+    }
+
+    #[test]
+    fn rename_entity_syncs_model_type_references() {
+        let (_t, h) = seeded();
+        let pid =
+            h.state().projects.iter().find(|p| p.id == "example-payments-hub").expect("payments example").id.clone();
+        h.set_active(pid.clone()).unwrap();
+        h.rename_entity(pid.clone(), "entity:Payment".into(), "Transaction".into()).unwrap();
+        let st = h.state();
+        let p = st.projects.iter().find(|p| p.id == pid).unwrap();
+        assert!(p.entities.iter().any(|e| e.name == "Transaction"));
+        let ev = p.entities.iter().find(|e| e.name == "PaymentEvent").unwrap();
+        let field = ev.fields.iter().find(|f| f.name == "payment").unwrap();
+        assert_eq!(field.ty, "Transaction", "{field:?}");
+        assert!(p.relations.iter().any(|r| r.from == "PaymentEvent" && r.to == "Transaction"));
+        let svc = p.beans.iter().find(|b| b.name == "PaymentService").unwrap();
+        assert!(svc.methods.iter().any(|m| m.name == "initiate" && m.returns == "Transaction"), "{:?}", svc.methods);
+        assert!(
+            p.endpoints.iter().any(|e| e.path == "/api/payments/{id}" && e.returns == "Transaction"),
+            "{:?}",
+            p.endpoints.iter().map(|e| (&e.path, &e.returns)).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn scanned_uses_resolved_folder_path() {
+        let mut t = TestCells::new();
+        let h = t.cell::<Javis>();
+        h.boot().unwrap();
+        let outcome = |path: &str| ScanOutcome {
+            path: path.into(),
+            files: vec![
+                RawFile { path: "pom.xml".into(), content: "<project><artifactId>shop</artifactId></project>".into() },
+                RawFile {
+                    path: "src/main/java/demo/Shop.java".into(),
+                    content: "package demo; import jakarta.persistence.*; @Entity public class Shop { @Id Long id; }"
+                        .into(),
+                },
+            ],
+            error: String::new(),
+        };
+        h.scanned("tilde-shop".into(), "~/sample/shop".into(), outcome("/tmp/sample/shop")).unwrap();
+        t.settle();
+        let canonical = analyzer::id_for_path("/tmp/sample/shop");
+        let st = h.state();
+        let p = st.projects.iter().find(|p| p.id == canonical).expect("resolved-path id");
+        assert_eq!(p.path, "/tmp/sample/shop");
+        assert_eq!(st.active, canonical);
+        assert!(p.entities.iter().any(|e| e.id == "entity:Shop"));
+
+        // Refreshing the open project keeps its aspect view and a selection that still resolves;
+        // scanning the same folder under another raw path reuses the same workspace entry.
+        h.focus("entities".into(), "entity".into(), "entity:Shop".into()).unwrap();
+        h.scanned("other-id".into(), "~/sample/shop".into(), outcome("/tmp/sample/shop")).unwrap();
+        t.settle();
+        let st = h.state();
+        assert_eq!(st.projects.iter().filter(|p| p.source == "disk").count(), 1, "one entry per resolved folder");
+        assert_eq!(st.active, canonical);
+        assert_eq!(st.view, "entities");
+        assert_eq!(st.selection.kind, "entity");
+        assert_eq!(st.selection.id, "entity:Shop");
+        assert!(st.notice.starts_with("Refreshed shop"), "notice {}", st.notice);
+    }
+
+    #[test]
+    fn refresh_clears_selection_that_no_longer_exists() {
+        let mut t = TestCells::new();
+        let h = t.cell::<Javis>();
+        h.boot().unwrap();
+        let outcome = |entity: &str| ScanOutcome {
+            path: "/tmp/refresh-shop".into(),
+            files: vec![
+                RawFile { path: "pom.xml".into(), content: "<project><artifactId>shop</artifactId></project>".into() },
+                RawFile {
+                    path: format!("src/main/java/demo/{entity}.java"),
+                    content: format!(
+                        "package demo; import jakarta.persistence.*; @Entity public class {entity} {{ @Id Long id; }}"
+                    ),
+                },
+            ],
+            error: String::new(),
+        };
+        h.scanned("refresh-shop".into(), "/tmp/refresh-shop".into(), outcome("OldName")).unwrap();
+        t.settle();
+        h.focus("entities".into(), "entity".into(), "entity:OldName".into()).unwrap();
+        h.scanned("refresh-shop".into(), "/tmp/refresh-shop".into(), outcome("NewName")).unwrap();
+        t.settle();
+        let st = h.state();
+        assert_eq!(st.view, "entities");
+        assert_eq!(st.selection.kind, "", "stale selection clears: {:?}", st.selection);
     }
 
     #[test]
@@ -3742,6 +5537,305 @@ mod tests {
         assert!(p2.endpoints.iter().any(|e| e.controller == "A" && e.path == "/api/y"));
         let a_java = std::fs::read_to_string(root.join("src/main/java/demo/A.java")).unwrap();
         assert!(a_java.contains("@GetMapping(\"/y\")"), "{a_java}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn field_rename_updates_relations_without_touching_other_classes() {
+        let dir = std::env::temp_dir().join(format!("javis-field-rel-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("rel-shop");
+        std::fs::create_dir_all(root.join("src/main/java/demo")).unwrap();
+        std::fs::create_dir_all(root.join("src/main/resources/db")).unwrap();
+        std::fs::write(
+            root.join("pom.xml"),
+            r#"<project><artifactId>rel-shop</artifactId><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-data-jpa</artifactId></dependency></dependencies></project>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main/java/demo/Item.java"),
+            "package demo;\nimport jakarta.persistence.*;\n@Entity\n@Table(name = \"item\")\npublic class Item {\n    @Id @GeneratedValue private Long id;\n    @Column(name = \"name\", nullable = false) private String name;\n    @ManyToOne\n    private Owner owner;\n    String getName() { return this.name; }\n    void setName(String name) { this.name = name; }\n    String label(Owner other) { return other.getName() + this.getName(); }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main/java/demo/Owner.java"),
+            "package demo;\nimport jakarta.persistence.*;\n@Entity\n@Table(name = \"owner\")\npublic class Owner {\n    @Id private Long id;\n    private String name;\n    @OneToMany(mappedBy = \"owner\") private List<Item> items;\n    @OneToMany(mappedBy = \"owner\") private List<Order> orders;\n    String getName() { return name; }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main/java/demo/Order.java"),
+            "package demo;\nimport jakarta.persistence.*;\n@Entity\n@Table(name = \"purchase_order\")\npublic class Order {\n    @Id private Long id;\n    @ManyToOne private Owner owner;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main/java/demo/ItemService.java"),
+            "package demo;\npublic class ItemService {\n    String itemName(Item item, Owner other) { return item.getName() + other.getName(); }\n    void rename(Item item) { item.setName(\"x\"); }\n    String ref(Owner o) { return o.getName(); }\n    java.util.function.Function<Item, String> f = Item::getName;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main/resources/db/schema.sql"),
+            "CREATE TABLE owner (id BIGINT PRIMARY KEY, name VARCHAR(40));\nCREATE TABLE item (id BIGINT PRIMARY KEY, name VARCHAR(40) NOT NULL, owner_id BIGINT REFERENCES owner(id));\n",
+        )
+        .unwrap();
+        let mut t = TestCells::new();
+        let h = t.cell::<Javis>();
+        h.boot().unwrap();
+        h.scan_path(root.to_string_lossy().into_owned()).unwrap();
+        t.settle();
+        let p = h.state().projects.iter().find(|x| x.source == "disk").unwrap().clone();
+        let item_file = root.join("src/main/java/demo/Item.java");
+        let owner_file = root.join("src/main/java/demo/Owner.java");
+        let service_file = root.join("src/main/java/demo/ItemService.java");
+        let schema_file = root.join("src/main/resources/db/schema.sql");
+        let owner_before = std::fs::read_to_string(&owner_file).unwrap();
+
+        // Field rename: entity file keeps annotation keys/other qualifiers intact, typed callers follow,
+        // other entities with the same field/getter name stay untouched.
+        h.rename_field(p.id.clone(), "entity:Item".into(), "name".into(), "title".into()).unwrap();
+        t.settle();
+        let item_java = std::fs::read_to_string(&item_file).unwrap();
+        assert!(item_java.contains("private String title;"), "{item_java}");
+        assert!(item_java.contains("@Column(name = \"title\", nullable = false)"), "{item_java}");
+        assert!(item_java.contains("@Table(name = \"item\")"), "{item_java}");
+        assert!(item_java.contains("String getTitle() { return this.title; }"), "{item_java}");
+        assert!(item_java.contains("void setTitle(String title) { this.title = title; }"), "{item_java}");
+        assert!(item_java.contains("other.getName() + this.getTitle()"), "foreign accessor stays: {item_java}");
+        assert_eq!(std::fs::read_to_string(&owner_file).unwrap(), owner_before, "other entity untouched");
+        let svc = std::fs::read_to_string(&service_file).unwrap();
+        assert!(svc.contains("item.getTitle()") && svc.contains("item.setTitle("), "{svc}");
+        assert!(svc.contains("other.getName()") && svc.contains("o.getName()"), "{svc}");
+        assert!(svc.contains("Item::getTitle"), "{svc}");
+        let sql = std::fs::read_to_string(&schema_file).unwrap();
+        assert!(sql.contains("CREATE TABLE owner (id BIGINT PRIMARY KEY, name VARCHAR(40));"), "{sql}");
+        assert!(sql.contains("title VARCHAR(40) NOT NULL"), "{sql}");
+        assert!(!sql.contains("name VARCHAR(40) NOT NULL"), "{sql}");
+
+        // Owning relation rename: implicit join column follows, mappedBy follows, no @Column is added.
+        let ent = h
+            .state()
+            .projects
+            .iter()
+            .find(|x| x.id == p.id)
+            .unwrap()
+            .entities
+            .iter()
+            .find(|e| e.id == "entity:Item")
+            .unwrap()
+            .clone();
+        assert!(ent.fields.iter().any(|f| f.name == "owner" && f.column == "owner_id"), "{:?}", ent.fields);
+        h.rename_field(p.id.clone(), "entity:Item".into(), "owner".into(), "buyer".into()).unwrap();
+        t.settle();
+        let p2 = h.state().projects.iter().find(|x| x.id == p.id).unwrap().clone();
+        let ent2 = p2.entities.iter().find(|e| e.id == "entity:Item").unwrap();
+        assert!(ent2.fields.iter().any(|f| f.name == "buyer" && f.column == "buyer_id"), "{:?}", ent2.fields);
+        let rel = p2.relations.iter().find(|r| r.from == "Item" && r.field == "buyer").expect("renamed relation");
+        assert_eq!(rel.id, "rel:Item:buyer:Owner");
+        let inverse = p2.relations.iter().find(|r| r.from == "Owner" && r.field == "items").expect("inverse relation");
+        assert_eq!(inverse.mapped_by, "buyer", "mappedBy follows renamed field");
+        let owner_java = std::fs::read_to_string(&owner_file).unwrap();
+        assert!(owner_java.contains("mappedBy = \"buyer\""), "inverse annotation follows: {owner_java}");
+        assert_eq!(owner_java.matches("mappedBy = \"buyer\"").count(), 1, "only Item inverse changes: {owner_java}");
+        assert_eq!(owner_java.matches("mappedBy = \"owner\"").count(), 1, "Order inverse stays: {owner_java}");
+        assert!(owner_java.contains("@OneToMany(mappedBy = \"owner\") private List<Order> orders;"), "{owner_java}");
+        let orders_inv = p2.relations.iter().find(|r| r.from == "Owner" && r.field == "orders").unwrap();
+        assert_eq!(orders_inv.mapped_by, "owner");
+        let table = p2.tables.iter().find(|t| t.name == "item").expect("item table");
+        assert!(table.columns.iter().any(|c| c.name == "buyer_id" && c.fk == "owner"), "{:?}", table.columns);
+        assert!(!table.columns.iter().any(|c| c.name == "owner_id"), "{:?}", table.columns);
+        let item_java = std::fs::read_to_string(&item_file).unwrap();
+        assert!(item_java.contains("private Owner buyer;"), "{item_java}");
+        assert!(!item_java.contains("@Column(name = \"buyer_id\""), "relation field must not get @Column: {item_java}");
+        let sql = std::fs::read_to_string(&schema_file).unwrap();
+        assert!(sql.contains("buyer_id BIGINT REFERENCES owner(id)"), "{sql}");
+        assert!(!sql.contains("owner_id"), "{sql}");
+
+        // Owning relation column edit patches @JoinColumn and the schema.
+        h.set_column_name(p.id.clone(), "entity:Item".into(), "buyer".into(), "purchaser_id".into()).unwrap();
+        t.settle();
+        let item_java = std::fs::read_to_string(&item_file).unwrap();
+        assert!(item_java.contains("@JoinColumn(name = \"purchaser_id\")\n    private Owner buyer;"), "{item_java}");
+        let p3 = h.state().projects.iter().find(|x| x.id == p.id).unwrap().clone();
+        let rel = p3.relations.iter().find(|r| r.from == "Item" && r.field == "buyer").unwrap();
+        assert_eq!(rel.join_column, "purchaser_id");
+        assert!(p3.tables.iter().find(|t| t.name == "item").unwrap().columns.iter().any(|c| c.name == "purchaser_id"));
+        let sql = std::fs::read_to_string(&schema_file).unwrap();
+        assert!(sql.contains("purchaser_id BIGINT REFERENCES owner(id)"), "{sql}");
+        assert!(!sql.contains("buyer_id"), "{sql}");
+
+        // Relation constraints live on @JoinColumn; inverse sides and generated relations are refused.
+        h.set_field_prop(p.id.clone(), "entity:Item".into(), "buyer".into(), "nullable".into(), "false".into())
+            .unwrap();
+        t.settle();
+        let item_java = std::fs::read_to_string(&item_file).unwrap();
+        assert!(
+            item_java.contains("@JoinColumn(name = \"purchaser_id\", nullable = false)\n    private Owner buyer;"),
+            "{item_java}"
+        );
+        assert!(!item_java.contains("@Column(name = \"purchaser_id\""), "{item_java}");
+        let p3 = h.state().projects.iter().find(|x| x.id == p.id).unwrap().clone();
+        let buyer_field = p3
+            .entities
+            .iter()
+            .find(|e| e.id == "entity:Item")
+            .unwrap()
+            .fields
+            .iter()
+            .find(|f| f.name == "buyer")
+            .unwrap();
+        assert!(!buyer_field.nullable, "{buyer_field:?}");
+        let purchaser_col = p3
+            .tables
+            .iter()
+            .find(|t| t.name == "item")
+            .unwrap()
+            .columns
+            .iter()
+            .find(|c| c.name == "purchaser_id")
+            .unwrap();
+        assert!(!purchaser_col.nullable, "{purchaser_col:?}");
+        assert!(
+            h.set_field_prop(p.id.clone(), "entity:Item".into(), "buyer".into(), "generated".into(), "true".into())
+                .is_err()
+        );
+        assert!(
+            h.set_field_prop(p.id.clone(), "entity:Owner".into(), "items".into(), "unique".into(), "true".into())
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(&item_file).unwrap(), item_java);
+
+        // Column collisions are refused for both field and column renames.
+        assert!(
+            h.set_column_name(p.id.clone(), "entity:Item".into(), "buyer".into(), "title".into()).is_err(),
+            "renaming a column onto an existing column must fail"
+        );
+        assert!(
+            h.rename_field(p.id.clone(), "entity:Item".into(), "title".into(), "purchaserId".into()).is_err(),
+            "renaming a field onto an existing column must fail"
+        );
+        assert_eq!(std::fs::read_to_string(&item_file).unwrap(), item_java);
+        assert_eq!(std::fs::read_to_string(&schema_file).unwrap(), sql);
+
+        // Non-owning relation rename: no table column or @Column is invented,
+        // and naming a column on the inverse side is refused.
+        h.rename_field(p.id.clone(), "entity:Owner".into(), "items".into(), "entries".into()).unwrap();
+        t.settle();
+        let owner_after = std::fs::read_to_string(&owner_file).unwrap();
+        assert!(owner_after.contains("private List<Item> entries;"), "{owner_after}");
+        assert!(owner_after.contains("@Table(name = \"owner\")"), "{owner_after}");
+        assert!(!owner_after.contains("@Column(name = \"entries\""), "{owner_after}");
+        let p4 = h.state().projects.iter().find(|x| x.id == p.id).unwrap().clone();
+        assert!(p4.relations.iter().any(|r| r.from == "Owner" && r.field == "entries"));
+        assert!(p4.tables.iter().find(|t| t.name == "owner").unwrap().columns.iter().all(|c| c.name != "entries"));
+        assert!(h.set_column_name(p.id.clone(), "entity:Owner".into(), "entries".into(), "item_list".into()).is_err());
+        assert_eq!(std::fs::read_to_string(&schema_file).unwrap(), sql);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edits_sync_database_tags_file_meta_and_main_class() {
+        let dir = std::env::temp_dir().join(format!("javis-meta-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("meta-shop");
+        std::fs::create_dir_all(root.join("src/main/java/demo")).unwrap();
+        std::fs::create_dir_all(root.join("src/main/resources")).unwrap();
+        std::fs::write(
+            root.join("pom.xml"),
+            r#"<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.5.0</version></parent><artifactId>meta-shop</artifactId><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-data-jpa</artifactId></dependency></dependencies></project>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main/java/demo/DemoApplication.java"),
+            "package demo;\nimport org.springframework.boot.autoconfigure.SpringBootApplication;\n@SpringBootApplication\npublic class DemoApplication {\n    public static void main(String[] args) {}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main/java/demo/Item.java"),
+            "package demo;\nimport jakarta.persistence.*;\n@Entity\npublic class Item {\n    @Id private Long id;\n    private String name;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/main/resources/application.properties"),
+            "server.port=8081\nspring.datasource.url=jdbc:postgresql://localhost/shop\n",
+        )
+        .unwrap();
+        let mut t = TestCells::new();
+        let h = t.cell::<Javis>();
+        h.boot().unwrap();
+        h.scan_path(root.to_string_lossy().into_owned()).unwrap();
+        t.settle();
+        let p = h.state().projects.iter().find(|x| x.source == "disk").unwrap().clone();
+        assert_eq!(p.main_class, "demo.DemoApplication");
+        assert_eq!(p.database, "PostgreSQL");
+        assert!(p.tags.iter().any(|tag| tag == "PostgreSQL"), "{:?}", p.tags);
+
+        h.rename_bean(p.id.clone(), "bean:DemoApplication".into(), "ShopApplication".into()).unwrap();
+        t.settle();
+        assert_eq!(h.state().projects.iter().find(|x| x.id == p.id).unwrap().main_class, "demo.ShopApplication");
+        assert!(root.join("src/main/java/demo/ShopApplication.java").exists());
+        assert!(!root.join("src/main/java/demo/DemoApplication.java").exists());
+
+        let cfg = p.configs.iter().find(|c| c.key == "spring.datasource.url").unwrap().clone();
+        h.update_config(p.id.clone(), cfg.id.clone(), "jdbc:mysql://localhost/shop".into()).unwrap();
+        t.settle();
+        let st = h.state();
+        let p2 = st.projects.iter().find(|x| x.id == p.id).unwrap().clone();
+        assert_eq!(p2.database, "MySQL");
+        assert_eq!(p2.db_url, "jdbc:mysql://localhost/shop");
+        assert!(p2.tags.iter().any(|tag| tag == "MySQL"), "{:?}", p2.tags);
+        assert!(!p2.tags.iter().any(|tag| tag == "PostgreSQL"), "stale db tag: {:?}", p2.tags);
+
+        h.set_table_name(p.id.clone(), "entity:Item".into(), "catalog_item".into()).unwrap();
+        t.settle();
+        let st = h.state();
+        let p3 = st.projects.iter().find(|x| x.id == p.id).unwrap().clone();
+        let f = p3.files.iter().find(|f| f.path == "src/main/java/demo/Item.java").expect("Item.java");
+        assert!(f.content.contains("@Table(name = \"catalog_item\")"), "{}", f.content);
+        assert_eq!(f.lines, f.content.lines().count() as u32, "line metadata refreshed");
+        assert_eq!(f.size, f.content.len() as u32, "size metadata refreshed");
+        assert_eq!(p3.stats.loc, p3.files.iter().map(|f| f.lines).sum::<u32>(), "LOC refreshed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn endpoint_route_edit_refreshes_source_metadata() {
+        let dir = std::env::temp_dir().join(format!("javis-endpoint-meta-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("claims-api");
+        std::fs::create_dir_all(root.join("src/main/java/demo")).unwrap();
+        std::fs::write(root.join("pom.xml"), r#"<project><artifactId>claims-api</artifactId><dependencies><dependency><groupId>jakarta.platform</groupId><artifactId>jakarta.jakartaee-api</artifactId><version>11.0.0</version></dependency></dependencies></project>"#).unwrap();
+        std::fs::write(
+            root.join("src/main/java/demo/ClaimResource.java"),
+            "package demo;\nimport jakarta.ws.rs.*;\n@Path(\"/claims\")\npublic class ClaimResource {\n    @GET\n    public String list() { return \"ok\"; }\n}\n",
+        )
+        .unwrap();
+        let mut t = TestCells::new();
+        let h = t.cell::<Javis>();
+        h.boot().unwrap();
+        h.scan_path(root.to_string_lossy().into_owned()).unwrap();
+        t.settle();
+        let p = h.state().projects.iter().find(|x| x.source == "disk").unwrap().clone();
+        let ep = p.endpoints.iter().find(|e| e.controller == "ClaimResource").expect("endpoint").clone();
+        h.rename_endpoint(p.id.clone(), ep.id.clone(), "/claims/all".into()).unwrap();
+        t.settle();
+        let p2 = h.state().projects.iter().find(|x| x.id == p.id).unwrap().clone();
+        let f = p2.files.iter().find(|f| f.path == "src/main/java/demo/ClaimResource.java").expect("resource file");
+        assert!(f.content.contains("@Path(\"/all\")"), "{}", f.content);
+        assert_eq!(f.lines, f.content.lines().count() as u32, "lines refreshed after inserting @Path");
+        assert_eq!(f.size, f.content.len() as u32, "size refreshed after inserting @Path");
+        assert_eq!(p2.stats.loc, p2.files.iter().map(|f| f.lines).sum::<u32>());
+        let disk = std::fs::read_to_string(root.join("src/main/java/demo/ClaimResource.java")).unwrap();
+        assert!(disk.contains("@Path(\"/all\")"), "{disk}");
+
+        let ep2 = p2.endpoints.iter().find(|e| e.controller == "ClaimResource").expect("endpoint 2").clone();
+        assert_eq!(ep2.path, "/claims/all");
+        h.rename_endpoint(p.id.clone(), ep2.id.clone(), "/claims".into()).unwrap();
+        t.settle();
+        let p3 = h.state().projects.iter().find(|x| x.id == p.id).unwrap().clone();
+        let f3 = p3.files.iter().find(|f| f.path == "src/main/java/demo/ClaimResource.java").expect("resource file 3");
+        assert!(!f3.content.contains("@Path(\"/all\")"), "{}", f3.content);
+        assert_eq!(f3.lines, f3.content.lines().count() as u32, "lines refreshed after removing @Path");
+        assert_eq!(f3.size, f3.content.len() as u32, "size refreshed after removing @Path");
+        assert_eq!(p3.stats.loc, p3.files.iter().map(|f| f.lines).sum::<u32>());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
