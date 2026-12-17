@@ -35,6 +35,7 @@
       "set_table_name",
       "set_column_name",
       "set_field_prop",
+      "rename_endpoint",
       "rename_bean",
       "update_config",
       "patched",

@@ -728,8 +728,8 @@ fn EndpointCard(endpoint: Endpoint) -> View {
     let eid = e.id.clone();
     let eid2 = e.id.clone();
     rsx! {
-        div { class: "endpoint-card", "data-t": format!("endpoint-{}-{}", e.method, e.handler),
-            button { class: "endpoint-main", onclick: move |_| act!(select("endpoint".into(), eid.clone())),
+        div { class: "endpoint-card", "data-t": format!("endpoint-{}-{}-{}", e.method, e.controller, e.handler),
+            button { class: "endpoint-main", "data-t": format!("endpoint-open-{}-{}-{}", e.method, e.controller, e.handler), onclick: move |_| act!(select("endpoint".into(), eid.clone())),
                 div { class: "endpoint-top",
                     span { class: format!("http-badge {}", method_class(&e.method)), "{e.method}" }
                     code { class: "endpoint-path", "{e.path}" }
@@ -742,7 +742,7 @@ fn EndpointCard(endpoint: Endpoint) -> View {
                     if !e.params.is_empty() { span { class: "param-list", "{e.params.join(\", \")}" } }
                 }
             }
-            button { class: "endpoint-flow-btn", "data-t": format!("flow-btn-{}", e.handler), onclick: move |_| {
+            button { class: "endpoint-flow-btn", "data-t": format!("flow-btn-{}-{}", e.controller, e.handler), onclick: move |_| {
                 let id = eid2.clone();
                 if act!(open_endpoint_flow(id)).is_some() {
                     aio::kit::toast("Opened request flow", aio::kit::Tone::Info);

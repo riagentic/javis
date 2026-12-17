@@ -84,7 +84,7 @@ pub fn Inspector(project: Option<Project>) -> View {
                         }
                         "endpoint" => {
                             match p.endpoints.iter().find(|e| e.id == s.id).cloned() {
-                                Some(e) => rsx! { EndpointInspector { key: "{e.id}", endpoint: e.clone(), beans: p.beans.clone() } },
+                                Some(e) => rsx! { EndpointInspector { key: "{e.id}", project_id: p.id.clone(), endpoint: e.clone(), beans: p.beans.clone() } },
                                 None => rsx! { MissingInspector { key: "missing-endpoint", what: "endpoint" } },
                             }
                         }
@@ -450,11 +450,14 @@ fn BeanInspector(project_id: String, bean: Bean, beans: Vec<Bean>) -> View {
 }
 
 #[component]
-fn EndpointInspector(endpoint: Endpoint, beans: Vec<Bean>) -> View {
+fn EndpointInspector(project_id: String, endpoint: Endpoint, beans: Vec<Bean>) -> View {
+    let path = signal(|| endpoint.path.clone());
     let e = endpoint;
     let controller_is_bean = beans.iter().any(|b| b.name == e.controller);
     let ctrl_id = format!("bean:{}", e.controller);
     let eid = e.id.clone();
+    let pid = project_id.clone();
+    let path1 = path;
     rsx! {
         InspectorFrame { title: format!("{} {}", e.method, e.path), subtitle: format!("{}.{}()", e.controller, e.handler), badge: "ENDPOINT", badge_class: "b-green",
             div { class: "inspector-section",
@@ -465,6 +468,19 @@ fn EndpointInspector(endpoint: Endpoint, beans: Vec<Bean>) -> View {
                 }
                 p { class: "inspector-desc", "{e.description}" }
                 SourceLink { path: e.file.clone() }
+            }
+            div { class: "inspector-section",
+                h4 { "Rename route" }
+                label { class: "field-label", "Path" }
+                div { class: "edit-row",
+                    input { class: "edit-input", "data-t": "endpoint-path-input", "aria-label": "Endpoint route path", value: "{path}", oninput: move |ev| path.set(ev.value()), placeholder: "/api/resource" }
+                    button { class: "btn small primary", "data-t": "rename-endpoint", disabled: path.get().trim().is_empty() || path.get() == e.path, onclick: move |_| {
+                        if act!(rename_endpoint(pid.clone(), eid.clone(), path1.get())).is_some() {
+                            aio::kit::toast("Endpoint path updated", aio::kit::Tone::Success);
+                        }
+                    }, "Apply" }
+                }
+                p { class: "field-hint", "Built-in examples update the live model. Local projects also patch the controller mapping annotation on disk." }
             }
             div { class: "inspector-section",
                 h4 { "Request flow" }

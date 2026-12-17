@@ -342,6 +342,8 @@ struct PField {
     name: String,
     ty: String,
     anns: Vec<Ann>,
+    static_field: bool,
+    transient_field: bool,
 }
 
 impl PField {
@@ -472,7 +474,7 @@ fn find_top_char(b: &[u8], target: u8) -> Option<usize> {
     None
 }
 
-fn parse_fields(decl: &[u8], anns: &[Ann]) -> Vec<PField> {
+fn parse_fields(decl: &[u8], anns: &[Ann], static_field: bool, transient_field: bool) -> Vec<PField> {
     let text = String::from_utf8_lossy(decl).into_owned();
     let text = strip_leading_modifiers(text.trim()).trim().to_string();
     if text.is_empty() || text.contains(" class ") || text.starts_with("class ") {
@@ -490,11 +492,11 @@ fn parse_fields(decl: &[u8], anns: &[Ann]) -> Vec<PField> {
     if name.is_empty() || ty.is_empty() || name.contains('(') {
         return out;
     }
-    out.push(PField { name, ty: ty.clone(), anns: anns.to_vec() });
+    out.push(PField { name, ty: ty.clone(), anns: anns.to_vec(), static_field, transient_field });
     for extra in parts.iter().skip(1) {
         let n = extra.trim().trim_end_matches("[]").to_string();
         if !n.is_empty() && !n.contains('(') {
-            out.push(PField { name: n, ty: ty.clone(), anns: anns.to_vec() });
+            out.push(PField { name: n, ty: ty.clone(), anns: anns.to_vec(), static_field, transient_field });
         }
     }
     out
@@ -556,6 +558,8 @@ fn parse_members(body: &[u8], base_offset: usize, src: &str) -> (Vec<PField>, Ve
         let (anns, ni) = parse_annotations(body, i);
         i = ni;
         // modifiers
+        let mut static_field = false;
+        let mut transient_field = false;
         loop {
             i = skip_ws(body, i);
             if i >= body.len() {
@@ -563,6 +567,11 @@ fn parse_members(body: &[u8], base_offset: usize, src: &str) -> (Vec<PField>, Ve
             }
             let (w, ni2) = read_ident(body, i);
             if !w.is_empty() && is_modifier_word(&w) {
+                if w == "static" {
+                    static_field = true;
+                } else if w == "transient" {
+                    transient_field = true;
+                }
                 i = ni2;
             } else {
                 break;
@@ -644,7 +653,7 @@ fn parse_members(body: &[u8], base_offset: usize, src: &str) -> (Vec<PField>, Ve
                     methods.push(m);
                 }
             } else {
-                fields.extend(parse_fields(decl, &anns));
+                fields.extend(parse_fields(decl, &anns, static_field, transient_field));
             }
             i = end_idx + 1;
         }
@@ -1661,7 +1670,7 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
             if f.anns.iter().any(|a| a.name == "Transient") {
                 continue;
             }
-            if f.ty.contains("static") {
+            if f.static_field || f.transient_field {
                 continue;
             }
             let col = f.ann("Column");
@@ -2381,20 +2390,24 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
         }
     }
     let mut ep_paths: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut ep_targets: HashMap<(String, String), String> = HashMap::new();
     for ep in &endpoints {
-        ep_paths
-            .entry((ep.method.clone(), ep.path.clone()))
-            .or_default()
-            .push(format!("{}.{}", ep.controller, ep.handler));
+        let key = (ep.method.clone(), ep.path.clone());
+        ep_paths.entry(key.clone()).or_default().push(format!("{}.{}", ep.controller, ep.handler));
+        ep_targets.entry(key).or_insert_with(|| ep.id.clone());
     }
     for ((method, path), handlers) in &ep_paths {
         if handlers.len() > 1 {
+            let target = ep_targets
+                .get(&(method.clone(), path.clone()))
+                .cloned()
+                .unwrap_or_else(|| format!("endpoint:{}:{}", method, path));
             add_issue(
                 "error",
                 "Duplicate endpoint path",
                 &format!("{} {} is mapped by {} handlers: {}", method, path, handlers.len(), handlers.join(", ")),
                 "endpoint",
-                &format!("endpoint:{}:{}", method, path),
+                &target,
             );
         }
     }
@@ -2837,6 +2850,68 @@ public class ClaimListener implements MessageListener { public void onMessage(Me
         assert!(insurance.messages.iter().any(|m| m.kind == "JMS"));
         let trading = projects.iter().find(|p| p.name.contains("Trading")).unwrap();
         assert_eq!(trading.database, "Oracle");
+    }
+
+    #[test]
+    fn duplicate_endpoint_issue_targets_a_real_endpoint() {
+        let files = vec![
+            file(
+                "pom.xml",
+                r#"<project><artifactId>dup</artifactId><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>"#,
+            ),
+            file(
+                "src/main/java/demo/A.java",
+                "package demo;\nimport org.springframework.web.bind.annotation.*;\n@RestController\n@RequestMapping(\"/api\")\npublic class A {\n    @GetMapping(\"/x\")\n    public String one() { return \"1\"; }\n}\n",
+            ),
+            file(
+                "src/main/java/demo/B.java",
+                "package demo;\nimport org.springframework.web.bind.annotation.*;\n@RestController\n@RequestMapping(\"/api\")\npublic class B {\n    @GetMapping(\"/x\")\n    public String two() { return \"2\"; }\n}\n",
+            ),
+        ];
+        let p = analyze_project("d".into(), "Dup".into(), "/tmp/dup".into(), "disk".into(), files);
+        assert_eq!(p.endpoints.len(), 2);
+        let issue = p.issues.iter().find(|i| i.title == "Duplicate endpoint path").expect("duplicate issue");
+        assert_eq!(issue.target_kind, "endpoint");
+        assert!(
+            p.endpoints.iter().any(|e| e.id == issue.target_id),
+            "issue target {} should be a full endpoint id",
+            issue.target_id
+        );
+    }
+
+    #[test]
+    fn skips_static_and_transient_entity_fields() {
+        let files = vec![
+            file(
+                "pom.xml",
+                r#"<project><artifactId>demo</artifactId><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-data-jpa</artifactId></dependency></dependencies></project>"#,
+            ),
+            file(
+                "src/main/java/demo/Account.java",
+                r#"
+package demo;
+import jakarta.persistence.*;
+@Entity
+@Table(name = "accounts")
+public class Account {
+    private static final long serialVersionUID = 1L;
+    public static final String TABLE = "accounts";
+    @Id @GeneratedValue private Long id;
+    private transient String cachedLabel;
+    @Transient private String ignoredToo;
+    @Column(nullable = false) private String owner;
+    static long instanceCount = 0;
+}
+"#,
+            ),
+        ];
+        let p = analyze_project("s".into(), "Static".into(), "/tmp/static".into(), "disk".into(), files);
+        let entity = p.entities.iter().find(|e| e.name == "Account").expect("entity");
+        let names: Vec<&str> = entity.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["id", "owner"], "only persistent fields: {:?}", names);
+        let table = p.tables.iter().find(|t| t.name == "accounts").expect("table");
+        let cols: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(cols, vec!["id", "owner"], "table columns: {:?}", cols);
     }
 
     #[test]
