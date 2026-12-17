@@ -59,6 +59,14 @@ pub fn Inspector(project: Option<Project>) -> View {
                 None => rsx! { EmptyInspector { key: "none" } },
                 Some(p) => {
                     let s = sel.get();
+                    let build_file = p
+                        .files
+                        .iter()
+                        .find(|f| {
+                            matches!(f.path.rsplit('/').next().unwrap_or(&f.path), "pom.xml" | "build.gradle" | "build.gradle.kts")
+                        })
+                        .map(|f| f.path.clone())
+                        .unwrap_or_default();
                     match s.kind.as_str() {
                         "" => rsx! { ProjectSummary { key: format!("summary-{}", p.id), project: p.clone() } },
                         "entity" => {
@@ -132,7 +140,7 @@ pub fn Inspector(project: Option<Project>) -> View {
                         }
                         "dependency" => {
                             match p.dependencies.iter().find(|d| format!("dep:{}:{}", d.group, d.artifact) == s.id).cloned() {
-                                Some(d) => rsx! { DependencyInspector { key: "{s.id}", dep: d.clone() } },
+                                Some(d) => rsx! { DependencyInspector { key: "{s.id}", dep: d.clone(), build_file: build_file.clone() } },
                                 None => rsx! { MissingInspector { key: "missing-dep", what: "dependency" } },
                             }
                         }
@@ -144,7 +152,44 @@ pub fn Inspector(project: Option<Project>) -> View {
                         }
                         "issue" => {
                             match p.issues.iter().find(|i| i.id == s.id).cloned() {
-                                Some(i) => rsx! { IssueInspector { key: "{i.id}", issue: i.clone() } },
+                                Some(i) => {
+                                    let source: Option<(String, u32)> = match i.target_kind.as_str() {
+                                        "entity" => p.entities.iter().find(|e| e.id == i.target_id).map(|e| (e.file.clone(), e.line)),
+                                        "field" => parse_field_id(&i.target_id).and_then(|(eid, fname)| {
+                                            p.entities.iter().find(|e| e.id == eid).map(|e| {
+                                                let line = e
+                                                    .fields
+                                                    .iter()
+                                                    .find(|f| f.name == fname)
+                                                    .map(|f| f.line)
+                                                    .filter(|l| *l > 0)
+                                                    .unwrap_or(e.line);
+                                                (e.file.clone(), line)
+                                            })
+                                        }),
+                                        "bean" => p.beans.iter().find(|b| b.id == i.target_id).map(|b| (b.file.clone(), b.line)),
+                                        "endpoint" => p.endpoints.iter().find(|e| e.id == i.target_id).map(|e| (e.file.clone(), e.line)),
+                                        "table" => p.tables.iter().find(|t| t.id == i.target_id).and_then(|t| {
+                                            p.entities.iter().find(|e| e.name == t.entity).map(|e| (e.file.clone(), e.line))
+                                        }),
+                                        "column" => parse_column_id(&i.target_id).and_then(|(tid, cname)| {
+                                            p.tables.iter().find(|t| t.id == tid).and_then(|t| {
+                                                p.entities.iter().find(|e| e.name == t.entity).map(|e| {
+                                                    let line = e
+                                                        .fields
+                                                        .iter()
+                                                        .find(|f| f.column == cname || f.name == cname)
+                                                        .map(|f| f.line)
+                                                        .filter(|l| *l > 0)
+                                                        .unwrap_or(e.line);
+                                                    (e.file.clone(), line)
+                                                })
+                                            })
+                                        }),
+                                        _ => None,
+                                    };
+                                    rsx! { IssueInspector { key: "{i.id}", issue: i.clone(), source } }
+                                }
                                 None => rsx! { MissingInspector { key: "missing-issue", what: "insight" } },
                             }
                         }
@@ -195,6 +240,24 @@ fn ProjectSummary(project: Project) -> View {
                 h4 { "Run command" }
                 div { class: "command-box compact", code { "{p.run_command}" } }
             }
+            {
+                let main_simple = p.main_class.rsplit('.').next().unwrap_or("").to_string();
+                let main_file = p.files.iter().find(|f| {
+                    !main_simple.is_empty()
+                        && (f.path.ends_with(&format!("/{main_simple}.java")) || f.path == format!("{main_simple}.java"))
+                }).map(|f| f.path.clone());
+                let main_line = p.beans.iter().find(|b| b.name == main_simple).map(|b| b.line).unwrap_or(0);
+                match main_file {
+                    Some(path) => rsx! {
+                        div { class: "inspector-section",
+                            h4 { "Entry point" }
+                            div { class: "readonly-box", code { "{p.main_class}" } }
+                            SourceLink { path, line: main_line }
+                        }
+                    },
+                    None => rsx! {},
+                }
+            }
             div { class: "inspector-hint",
                 span { class: "hint-icon", "◎" }
                 p { "Pick any node, row or step in the center canvas — its properties, source location and edit controls appear here." }
@@ -221,7 +284,7 @@ fn SourceLink(path: String, #[props(default)] line: u32) -> View {
     rsx! {
         button { class: "source-link", "data-t": "source-link", title: "{title}", onclick: move |_| act!(open_source_at(p.clone(), line)),
             span { class: "file-icon", "❮❯" }
-            span { "{path}" }
+            span { class: "source-link-path", "{path}" }
             if line > 0 { span { class: "source-link-line", "L{line}" } }
         }
     }
@@ -520,8 +583,17 @@ fn BeanInspector(project_id: String, bean: Bean, beans: Vec<Bean>) -> View {
                 div { class: "section-title-row", h4 { "Methods" }, span { class: "count-badge", "{b.methods.len()}" } }
                 div { class: "method-list",
                     for m in b.methods.clone() {
-                        div { key: "{m.name}", class: "method-card",
-                            div { class: "method-sig", code { "{m.signature}" } }
+                        button {
+                            key: "{m.name}-{m.line}",
+                            class: "method-card method-source",
+                            "data-t": format!("method-{}", m.name),
+                            title: if m.line > 0 { format!("Open source at line {}", m.line) } else { "Open source".to_string() },
+                            disabled: b.file.is_empty(),
+                            onclick: { let file = b.file.clone(); let line = m.line; move |_| act!(open_source_at(file.clone(), line)) },
+                            div { class: "method-sig-row",
+                                div { class: "method-sig", code { "{m.signature}" } }
+                                if m.line > 0 { span { class: "method-line", "L{m.line}" } }
+                            }
                             div { class: "method-anns",
                                 for a in m.annotations.clone() { span { key: "{a}", class: "ann-chip", "{a}" } }
                                 if m.annotations.is_empty() { span { class: "muted-note", "→ {m.returns}" } }
@@ -661,6 +733,16 @@ fn ColumnInspector(table: Table, column: TableColumn, entities: Vec<Entity>, tab
         if c.fk.is_empty() { None } else { tables.iter().find(|t| t.name.eq_ignore_ascii_case(&c.fk)).cloned() };
     let tid = table.id.clone();
     let _tid2 = table.id.clone();
+    let source: Option<(String, u32)> = entity.as_ref().map(|e| {
+        let line = e
+            .fields
+            .iter()
+            .find(|f| f.column == c.name || f.name == c.name)
+            .map(|f| f.line)
+            .filter(|l| *l > 0)
+            .unwrap_or(e.line);
+        (e.file.clone(), line)
+    });
     rsx! {
         InspectorFrame { title: c.name.clone(), subtitle: format!("{}.{} · {}", table.name, c.name, c.ty), badge: "COLUMN", badge_class: "b-slate",
             div { class: "inspector-section",
@@ -691,6 +773,9 @@ fn ColumnInspector(table: Table, column: TableColumn, entities: Vec<Entity>, tab
                     }
                     if let Some(t) = fk_table.clone() {
                         button { class: "btn small", onclick: { let fid = t.id.clone(); move |_| act!(focus("er".to_string(), "table".to_string(), fid.clone())) }, "Referenced table {t.name}" }
+                    }
+                    if let Some((file, line)) = source.clone() {
+                        button { class: "btn small", "data-t": "column-open-source", onclick: move |_| act!(open_source_at(file.clone(), line)), if line > 0 { "View source · L{line}" } else { "View source" } }
                     }
                 }
                 div { class: "muted-note", "To change nullability or uniqueness, select a field of the entity in the Entities view." }
@@ -728,8 +813,14 @@ fn FlowInspector(flow: Flow) -> View {
 fn FlowStepRow(flow_id: String, index: usize, step: FlowStep) -> View {
     let st = step;
     let sid = format!("{flow_id}#{}", st.id);
+    let file = st.file.clone();
+    let line = st.line;
+    let has_file = !st.file.is_empty();
     rsx! {
-        button { class: format!("step-insp-row {}", kind_class(&st.kind)), onclick: move |_| act!(select("step".to_string(), sid.clone())),
+        button { class: format!("step-insp-row {}", kind_class(&st.kind)),
+            title: if has_file { "Click to inspect · double-click to open source" } else { "Click to inspect" },
+            onclick: move |_| act!(select("step".to_string(), sid.clone())),
+            ondoubleclick: move |_| { if has_file { act!(open_source_at(file.clone(), line)); } },
             span { class: "step-insp-num", "{index + 1}" }
             div { class: "step-insp-text",
                 span { class: "step-insp-label", "{st.label}" }
@@ -835,14 +926,14 @@ fn ConfigInspector(project_id: String, item: ConfigItem) -> View {
                     PropRow { label: "Category", value: config_category_label(&c.category).to_string() }
                     PropRow { label: "File", value: c.file.clone() }
                 }
-                SourceLink { path: c.file.clone() }
+                SourceLink { path: c.file.clone(), line: c.line }
             }
         }
     }
 }
 
 #[component]
-fn DependencyInspector(dep: Dependency) -> View {
+fn DependencyInspector(dep: Dependency, #[props(default)] build_file: String) -> View {
     let d = dep;
     rsx! {
         InspectorFrame { title: d.artifact.clone(), subtitle: d.group.clone(), badge: "DEPENDENCY", badge_class: "b-slate",
@@ -860,6 +951,12 @@ fn DependencyInspector(dep: Dependency) -> View {
                     PropRow { label: "Version", value: if d.version.is_empty() { "managed by parent / BOM".to_string() } else { d.version.clone() } }
                     PropRow { label: "Scope", value: if d.scope.is_empty() { "compile".to_string() } else { d.scope.clone() } }
                     PropRow { label: "Category", value: dependency_category_label(&d.category).to_string() }
+                }
+            }
+            if !build_file.is_empty() {
+                div { class: "inspector-section",
+                    h4 { "Build file" }
+                    SourceLink { path: build_file.clone() }
                 }
             }
             div { class: "inspector-hint", p { "Dependencies power the framework, ORM, database driver and messaging detections across the model." } }
@@ -889,9 +986,10 @@ fn FileInspector(file: SourceFile) -> View {
 }
 
 #[component]
-fn IssueInspector(issue: Issue) -> View {
+fn IssueInspector(issue: Issue, #[props(default)] source: Option<(String, u32)>) -> View {
     let i = issue;
     let iid = i.id.clone();
+    let source_click = source.clone();
     rsx! {
         InspectorFrame { title: i.title.clone(), subtitle: format!("{} insight", i.severity), badge: i.severity.to_uppercase(), badge_class: match i.severity.as_str() { "error" => "b-red", "warn" => "b-amber", _ => "b-blue" }.to_string(),
             div { class: "inspector-section",
@@ -904,6 +1002,9 @@ fn IssueInspector(issue: Issue) -> View {
                     PropRow { label: "ID", value: i.target_id.clone() }
                 }
                 button { class: "btn primary wide", "data-t": "jump-issue", onclick: move |_| act!(jump_issue(iid.clone())), "Inspect target →" }
+                if let Some((file, line)) = source_click.clone() {
+                    button { class: "btn wide", "data-t": "issue-open-code", onclick: move |_| act!(open_source_at(file.clone(), line)), if line > 0 { "Open code · line {line}" } else { "Open code" } }
+                }
             }
         }
     }

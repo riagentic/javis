@@ -1179,7 +1179,7 @@ fn config_category(key: &str) -> String {
     }
 }
 
-fn push_config(out: &mut Vec<ConfigItem>, file: &str, key: &str, value: &str) {
+fn push_config(out: &mut Vec<ConfigItem>, file: &str, key: &str, value: &str, line: u32) {
     if key.is_empty() {
         return;
     }
@@ -1189,6 +1189,7 @@ fn push_config(out: &mut Vec<ConfigItem>, file: &str, key: &str, value: &str) {
         key: key.to_string(),
         value: val,
         file: file.to_string(),
+        line,
         category: config_category(key),
     });
 }
@@ -1230,7 +1231,7 @@ pub(crate) fn properties_split(line: &str) -> Option<(usize, usize)> {
 }
 
 fn parse_properties(file: &str, content: &str, out: &mut Vec<ConfigItem>) {
-    for line in content.lines() {
+    for (i, line) in content.lines().enumerate() {
         let t = line.trim();
         if t.is_empty() || t.starts_with('#') || t.starts_with('!') {
             continue;
@@ -1238,7 +1239,7 @@ fn parse_properties(file: &str, content: &str, out: &mut Vec<ConfigItem>) {
         if let Some((ke, vs)) = properties_split(t) {
             let k = t[..ke].trim();
             let v = t[vs..].trim();
-            push_config(out, file, k, v);
+            push_config(out, file, k, v, i as u32 + 1);
         }
     }
 }
@@ -1297,7 +1298,7 @@ fn strip_yaml_comment(s: &str) -> &str {
 
 fn parse_yaml(file: &str, content: &str, out: &mut Vec<ConfigItem>) {
     let mut stack: Vec<(usize, String)> = Vec::new();
-    for line in content.lines() {
+    for (line_idx, line) in content.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "---" || trimmed.starts_with('-') {
             continue;
@@ -1322,7 +1323,7 @@ fn parse_yaml(file: &str, content: &str, out: &mut Vec<ConfigItem>) {
                 full.push('.');
             }
             full.push_str(key);
-            push_config(out, file, &full, value);
+            push_config(out, file, &full, value, line_idx as u32 + 1);
         }
     }
 }
@@ -1358,6 +1359,37 @@ fn xml_attr_value(tag: &str, attr: &str) -> Option<String> {
     None
 }
 
+/// Replace XML comments with spaces preserving byte offsets and newlines.
+fn xml_comments_spaced(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0usize;
+    while i + 3 < b.len() {
+        if &b[i..i + 4] == b"<!--" {
+            for byte in out.iter_mut().take(i + 4).skip(i) {
+                *byte = b' ';
+            }
+            i += 4;
+            while i < b.len() {
+                if i + 2 < b.len() && &b[i..i + 3] == b"-->" {
+                    for byte in out.iter_mut().take(i + 3).skip(i) {
+                        *byte = b' ';
+                    }
+                    i += 3;
+                    break;
+                }
+                if b[i] != b'\n' {
+                    out[i] = b' ';
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
 /// Offset of the `>` closing the XML tag starting at `start`, skipping quoted values.
 fn xml_tag_end(s: &str, start: usize) -> Option<usize> {
     let b = s.as_bytes();
@@ -1383,7 +1415,8 @@ fn xml_tag_end(s: &str, start: usize) -> Option<usize> {
 }
 
 fn parse_persistence_xml(file: &str, content: &str, out: &mut Vec<ConfigItem>) {
-    let cleaned = strip_xml_comments(content);
+    let cleaned = xml_comments_spaced(content);
+    let raw = content;
     let content = cleaned.as_str();
     // <property name="..." value="..."/> (attributes may be in either order, spaced or single-quoted)
     let mut search = 0usize;
@@ -1395,13 +1428,13 @@ fn parse_persistence_xml(file: &str, content: &str, out: &mut Vec<ConfigItem>) {
         let name = xml_attr_value(tag, "name").unwrap_or_default();
         let value = xml_attr_value(tag, "value").unwrap_or_default();
         if !name.is_empty() {
-            push_config(out, file, &name, &value);
+            push_config(out, file, &name, &value, line_of(raw, start));
         }
     }
     if let Some(s) = content.find("<jta-data-source>") {
         let from = s + "<jta-data-source>".len();
         if let Some(e) = content[from..].find("</jta-data-source>") {
-            push_config(out, file, "jakarta.persistence.jta-data-source", &content[from..from + e]);
+            push_config(out, file, "jakarta.persistence.jta-data-source", &content[from..from + e], line_of(raw, s));
         }
     }
 }
@@ -2939,6 +2972,7 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
                     m.name,
                     m.params.iter().map(|(ty, n)| format!("{} {}", simple_type(ty), n)).collect::<Vec<_>>().join(", ")
                 ),
+                line: m.line,
                 annotations: m.anns.iter().map(|a| a.label()).collect(),
                 returns: simple_type(&m.returns),
             })
@@ -4592,5 +4626,35 @@ public class LineConsumer {
         assert_eq!(ep.line, line_of(controller_src, "public String"), "{ep:?}");
         let msg = p.messages.iter().find(|m| m.channel == "lines.topic").expect("listener message");
         assert_eq!(msg.line, line_of(consumer_src, "public void on"), "{msg:?}");
+        let service_src = r#"
+package demo;
+import org.springframework.stereotype.Service;
+@Service
+public class LineService {
+    public String hello(String name) {
+        return name;
+    }
+}
+"#;
+        let props_src = "# comment\nserver.port=9090\nspring.datasource.url=jdbc:postgresql://db/lines\n";
+        let yaml_src = "spring:\n  application:\n    name: lines-app\n";
+        let xml_src = "<persistence>\n  <!-- <property name=\"ignored\" value=\"x\"/> -->\n  <persistence-unit>\n    <properties>\n      <property name=\"hibernate.dialect\" value=\"org.hibernate.dialect.PostgreSQLDialect\"/>\n    </properties>\n  </persistence-unit>\n</persistence>\n";
+        let files = vec![
+            file("src/main/java/demo/LineService.java", service_src),
+            file("src/main/resources/application.properties", props_src),
+            file("src/main/resources/application.yml", yaml_src),
+            file("src/main/resources/META-INF/persistence.xml", xml_src),
+        ];
+        let p2 = analyze_project("lines2".into(), "Lines2".into(), "/tmp/lines2".into(), "disk".into(), files);
+        let svc = p2.beans.iter().find(|b| b.name == "LineService").expect("service bean");
+        let hello = svc.methods.iter().find(|m| m.name == "hello").expect("hello method");
+        assert_eq!(hello.line, line_of(service_src, "public String hello"), "{hello:?}");
+        let port = p2.configs.iter().find(|c| c.key == "server.port").expect("port config");
+        assert_eq!(port.line, line_of(props_src, "server.port=9090"), "{port:?}");
+        let app_name = p2.configs.iter().find(|c| c.key == "spring.application.name").expect("yaml config");
+        assert_eq!(app_name.line, line_of(yaml_src, "name: lines-app"), "{app_name:?}");
+        let dialect = p2.configs.iter().find(|c| c.key == "hibernate.dialect").expect("xml config");
+        assert_eq!(dialect.line, line_of(xml_src, "<property name=\"hibernate.dialect\""), "{dialect:?}");
+        assert!(p2.configs.iter().all(|c| c.key != "ignored"), "commented property must be ignored: {:?}", p2.configs);
     }
 }

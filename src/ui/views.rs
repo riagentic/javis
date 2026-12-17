@@ -1411,9 +1411,13 @@ fn ConfigRow(index: usize, item: ConfigItem) -> View {
     let sel = part(|s| &s.selection);
     let c = item;
     let id = c.id.clone();
+    let file = c.file.clone();
+    let line = c.line;
     rsx! {
         button { "data-t": format!("config-{index}-{}", c.key), class: sel.with(|s| format!("config-row{}", if s.kind == "config" && s.id == c.id { " selected" } else { "" })),
+            title: if line > 0 { format!("Click to inspect · double-click to open {} at line {}", file, line) } else { "Click to inspect".to_string() },
             onclick: move |_| act!(select("config".into(), id.clone())),
+            ondoubleclick: move |_| act!(open_source_at(file.clone(), line)),
             span { class: "config-key", "{c.key}" }
             span { class: "config-eq", "=" }
             span { class: "config-val", "{c.value}" }
@@ -1511,6 +1515,9 @@ pub fn SourceView(project: Project, search: String) -> View {
     let q = search;
     let sel = part(|s| &s.selection);
     let source_line = part(|s| &s.source_line);
+    let wrap = signal(|| false);
+    let font_size = signal(|| 11u8);
+    let goto_line = signal(String::new);
     let files: Vec<SourceFile> = p.files.iter().filter(|f| matches(&q, &[&f.path, &f.content])).cloned().collect();
     effect(move || {
         let line = source_line.get();
@@ -1546,23 +1553,90 @@ pub fn SourceView(project: Project, search: String) -> View {
                         };
                         match chosen {
                             Some(f) => {
-                                let styled = code_highlight_lines(&f.content);
+                                let lang = code_lang_for(&f.kind, &f.path);
+                                let styled = code_highlight_lines_for(&f.content, lang);
                                 let qq = q.clone();
                                 let line_total = styled.len();
+                                let outline = file_outline(&p, &f.path);
+                                let file_matches = if qq.trim().is_empty() {
+                                    0usize
+                                } else {
+                                    f.content.to_lowercase().matches(qq.trim().to_lowercase().as_str()).count()
+                                };
+                                let path_goto = f.path.clone();
+                                let path_copy = f.path.clone();
+                                let content_copy = f.content.clone();
                                 rsx! {
                                     div { class: "source-head",
                                         span { class: "source-kind", "{f.kind}" }
                                         code { class: "source-path", "{f.path}" }
                                         span { class: "source-meta", "{f.lines} lines · {} bytes", f.size }
+                                        if !qq.trim().is_empty() {
+                                            span { class: "source-match-chip", "{file_matches} in file" }
+                                        }
                                         if target_line > 0 && target_line as usize <= line_total {
                                             span { class: "source-line-chip", "line {target_line}" }
+                                        }
+                                        div { class: "source-actions",
+                                            div { class: "source-goto",
+                                                input {
+                                                    class: "edit-input source-goto-input", "data-t": "source-goto-input", "aria-label": "Go to line",
+                                                    placeholder: "Line #", value: "{goto_line}",
+                                                    oninput: move |ev| goto_line.set(ev.value()),
+                                                    onkeydown: { let path = path_goto.clone(); move |e| {
+                                                        if e.key() == Key::Enter {
+                                                            e.prevent_default();
+                                                            if let Ok(line) = goto_line.get().trim().parse::<u32>()
+                                                                && line > 0
+                                                            {
+                                                                act!(open_source_at(path.clone(), line));
+                                                            }
+                                                        }
+                                                    } }
+                                                }
+                                                button { class: "btn small", "data-t": "source-goto-line", title: "Jump to line", onclick: { let path = path_goto.clone(); move |_| {
+                                                    if let Ok(line) = goto_line.get().trim().parse::<u32>()
+                                                        && line > 0
+                                                    {
+                                                        act!(open_source_at(path.clone(), line));
+                                                    }
+                                                } }, "Go" }
+                                            }
+                                            button { class: if wrap.get() { "btn small active" } else { "btn small" }, "data-t": "source-wrap", title: "Toggle line wrapping", onclick: move |_| wrap.set(!wrap.get()), if wrap.get() { "Wrap on" } else { "Wrap" } }
+                                            button { class: "btn small", "data-t": "source-font-down", title: "Smaller code font", onclick: move |_| font_size.set(font_size.get().saturating_sub(1).max(9)), "A−" }
+                                            button { class: "btn small", "data-t": "source-font-up", title: "Larger code font", onclick: move |_| font_size.set((font_size.get() + 1).min(17)), "A+" }
+                                            button { class: "btn small", "data-t": "source-copy-path", title: "Copy file path", onclick: { let text = path_copy.clone(); move |_| { let text = text.clone(); spawn(async move {
+                                                if aio::ui::window::copy(&text).await { aio::kit::toast("File path copied", aio::kit::Tone::Success); } else { aio::kit::toast("Clipboard unavailable", aio::kit::Tone::Error); }
+                                            }); } }, "Copy path" }
+                                            button { class: "btn small primary", "data-t": "source-copy", title: "Copy entire file", onclick: { let text = content_copy.clone(); move |_| { let text = text.clone(); spawn(async move {
+                                                if aio::ui::window::copy(&text).await { aio::kit::toast("File content copied", aio::kit::Tone::Success); } else { aio::kit::toast("Clipboard unavailable", aio::kit::Tone::Error); }
+                                            }); } }, "Copy code" }
+                                        }
+                                    }
+                                    if !outline.is_empty() {
+                                        div { class: "source-outline", "data-t": "source-outline",
+                                            span { class: "outline-label", "Outline" }
+                                            for (oi, item) in outline.into_iter().enumerate() {
+                                                button {
+                                                    key: "{oi}",
+                                                    class: format!("outline-chip{}", if item.line == target_line { " active" } else { "" }),
+                                                    "data-t": format!("outline-{oi}"),
+                                                    title: format!("Jump to line {} — {}", item.line, item.detail),
+                                                    onclick: { let path = f.path.clone(); let line = item.line; move |_| act!(open_source_at(path.clone(), line)) },
+                                                    span { class: "outline-icon", "{item.icon}" }
+                                                    span { class: "outline-name", "{item.label}" }
+                                                    span { class: "outline-line", "L{item.line}" }
+                                                }
+                                            }
                                         }
                                     }
                                     div { class: "code-scroll",
                                         if styled.is_empty() {
                                             div { class: "source-empty-note", "This file is empty." }
                                         } else {
-                                            pre { class: "code-block",
+                                            pre {
+                                                class: wrap.with(|w| if *w { "code-block wrap".to_string() } else { "code-block".to_string() }),
+                                                style: font_size.with(|s| format!("font-size:{s}px")),
                                                 for (i, segs) in styled.into_iter().enumerate() {
                                                     CodeLine { key: "{i}", index: i, segs, target_line, query: qq.clone() }
                                                 }

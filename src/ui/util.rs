@@ -392,7 +392,46 @@ const JAVA_KEYWORDS: &[&str] = &[
 
 /// Lightweight syntax highlighting for source lines (Java-style keywords, strings/comments,
 /// annotations, numbers), preserving exact text and line boundaries.
-pub fn code_highlight_lines(content: &str) -> Vec<Vec<CodeSeg>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeLang {
+    Java,
+    Sql,
+    Config,
+    Xml,
+    Plain,
+}
+
+pub fn code_lang_for(kind: &str, path: &str) -> CodeLang {
+    let lower = path.to_ascii_lowercase();
+    if kind == "SQL" || lower.ends_with(".sql") {
+        CodeLang::Sql
+    } else if kind == "Config" || lower.ends_with(".properties") || lower.ends_with(".yml") || lower.ends_with(".yaml")
+    {
+        CodeLang::Config
+    } else if kind == "XML" || lower.ends_with(".xml") {
+        CodeLang::Xml
+    } else if kind == "Java" || lower.ends_with(".java") || lower.ends_with(".gradle") || lower.ends_with(".kts") {
+        CodeLang::Java
+    } else {
+        CodeLang::Plain
+    }
+}
+
+pub fn code_highlight_lines_for(content: &str, lang: CodeLang) -> Vec<Vec<CodeSeg>> {
+    match lang {
+        CodeLang::Java => highlight_java(content),
+        CodeLang::Sql => highlight_sql(content),
+        CodeLang::Config => highlight_config(content),
+        CodeLang::Xml => highlight_xml(content),
+        CodeLang::Plain => highlight_plain(content),
+    }
+}
+
+fn highlight_plain(content: &str) -> Vec<Vec<CodeSeg>> {
+    content.lines().map(|line| vec![CodeSeg { text: line.to_string(), class: "plain" }]).collect()
+}
+
+fn highlight_java(content: &str) -> Vec<Vec<CodeSeg>> {
     if content.is_empty() {
         return Vec::new();
     }
@@ -534,6 +573,532 @@ pub fn code_highlight_lines(content: &str) -> Vec<Vec<CodeSeg>> {
         lines.pop();
     }
     lines
+}
+
+const SQL_KEYWORDS: &[&str] = &[
+    "select",
+    "from",
+    "where",
+    "insert",
+    "into",
+    "values",
+    "update",
+    "set",
+    "delete",
+    "create",
+    "table",
+    "alter",
+    "drop",
+    "truncate",
+    "index",
+    "unique",
+    "primary",
+    "key",
+    "foreign",
+    "references",
+    "constraint",
+    "not",
+    "null",
+    "default",
+    "check",
+    "join",
+    "inner",
+    "left",
+    "right",
+    "outer",
+    "full",
+    "cross",
+    "on",
+    "group",
+    "by",
+    "order",
+    "having",
+    "limit",
+    "offset",
+    "union",
+    "all",
+    "distinct",
+    "as",
+    "and",
+    "or",
+    "in",
+    "is",
+    "like",
+    "between",
+    "exists",
+    "case",
+    "when",
+    "then",
+    "else",
+    "end",
+    "asc",
+    "desc",
+    "cascade",
+    "restrict",
+    "add",
+    "column",
+    "if",
+    "replace",
+    "view",
+    "sequence",
+    "trigger",
+    "procedure",
+    "function",
+    "begin",
+    "commit",
+    "rollback",
+    "grant",
+    "revoke",
+    "using",
+    "returning",
+    "conflict",
+    "do",
+    "nothing",
+    "concurrently",
+    "temporary",
+    "temp",
+    "global",
+    "local",
+    "schema",
+    "database",
+    "auto_increment",
+    "bigint",
+    "int",
+    "integer",
+    "smallint",
+    "tinyint",
+    "varchar",
+    "nvarchar",
+    "char",
+    "character",
+    "text",
+    "clob",
+    "blob",
+    "binary",
+    "boolean",
+    "bool",
+    "timestamp",
+    "datetime",
+    "date",
+    "time",
+    "interval",
+    "decimal",
+    "numeric",
+    "number",
+    "float",
+    "double",
+    "precision",
+    "real",
+    "serial",
+    "uuid",
+    "json",
+    "jsonb",
+    "xml",
+    "generated",
+    "always",
+    "identity",
+    "unsigned",
+    "signed",
+    "zerofill",
+];
+
+fn highlight_sql(content: &str) -> Vec<Vec<CodeSeg>> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum St {
+        Normal,
+        LineComment,
+        BlockComment,
+        Str,
+        Quoted,
+    }
+    let chars: Vec<char> = content.chars().collect();
+    let mut lines: Vec<Vec<CodeSeg>> = vec![Vec::new()];
+    let mut state = St::Normal;
+    let mut i = 0usize;
+    let at = |idx: usize| -> Option<char> { chars.get(idx).copied() };
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\n' {
+            lines.push(Vec::new());
+            if state == St::LineComment {
+                state = St::Normal;
+            }
+            i += 1;
+            continue;
+        }
+        match state {
+            St::Normal => {
+                if c == '-' && at(i + 1) == Some('-') {
+                    push_code_seg(&mut lines, "com", "--");
+                    i += 2;
+                    state = St::LineComment;
+                } else if c == '/' && at(i + 1) == Some('*') {
+                    push_code_seg(&mut lines, "com", "/*");
+                    i += 2;
+                    state = St::BlockComment;
+                } else if c == '\'' {
+                    push_code_seg(&mut lines, "str", "'");
+                    i += 1;
+                    state = St::Str;
+                } else if c == '"' {
+                    push_code_seg(&mut lines, "ann", "\"");
+                    i += 1;
+                    state = St::Quoted;
+                } else if c.is_ascii_alphabetic() || c == '_' {
+                    let start = i;
+                    i += 1;
+                    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '$') {
+                        i += 1;
+                    }
+                    let text: String = chars[start..i].iter().collect();
+                    let class = if SQL_KEYWORDS.contains(&text.to_ascii_lowercase().as_str()) { "kw" } else { "plain" };
+                    push_code_seg(&mut lines, class, &text);
+                } else if c.is_ascii_digit() {
+                    let start = i;
+                    i += 1;
+                    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '.')) {
+                        i += 1;
+                    }
+                    let text: String = chars[start..i].iter().collect();
+                    push_code_seg(&mut lines, "num", &text);
+                } else {
+                    push_code_seg(&mut lines, "plain", &c.to_string());
+                    i += 1;
+                }
+            }
+            St::LineComment => {
+                push_code_seg(&mut lines, "com", &c.to_string());
+                i += 1;
+            }
+            St::BlockComment => {
+                if c == '*' && at(i + 1) == Some('/') {
+                    push_code_seg(&mut lines, "com", "*/");
+                    i += 2;
+                    state = St::Normal;
+                } else {
+                    push_code_seg(&mut lines, "com", &c.to_string());
+                    i += 1;
+                }
+            }
+            St::Str => {
+                if c == '\'' && at(i + 1) == Some('\'') {
+                    push_code_seg(&mut lines, "str", "''");
+                    i += 2;
+                } else {
+                    push_code_seg(&mut lines, "str", &c.to_string());
+                    i += 1;
+                    if c == '\'' {
+                        state = St::Normal;
+                    }
+                }
+            }
+            St::Quoted => {
+                if c == '"' && at(i + 1) == Some('"') {
+                    push_code_seg(&mut lines, "ann", "\"\"");
+                    i += 2;
+                } else {
+                    push_code_seg(&mut lines, "ann", &c.to_string());
+                    i += 1;
+                    if c == '"' {
+                        state = St::Normal;
+                    }
+                }
+            }
+        }
+    }
+    if content.ends_with('\n') && lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
+fn push_line_seg(line: &mut Vec<CodeSeg>, class: &'static str, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = line.last_mut()
+        && last.class == class
+    {
+        last.text.push_str(text);
+        return;
+    }
+    line.push(CodeSeg { text: text.to_string(), class });
+}
+
+fn highlight_config(content: &str) -> Vec<Vec<CodeSeg>> {
+    let mut lines: Vec<Vec<CodeSeg>> = Vec::new();
+    for line in content.lines() {
+        let chars: Vec<char> = line.chars().collect();
+        let mut line_segs: Vec<CodeSeg> = Vec::new();
+        let lead = chars.iter().take_while(|c| c.is_whitespace()).count();
+        if chars.get(lead).is_some_and(|c| *c == '#' || *c == '!') {
+            push_line_seg(&mut line_segs, "com", line);
+            lines.push(line_segs);
+            continue;
+        }
+        // Find the first unquoted key/value separator (`=` or `:`), then color the key.
+        let mut delim: Option<usize> = None;
+        let mut quote: Option<char> = None;
+        let mut i = 0usize;
+        while i < chars.len() {
+            let c = chars[i];
+            if let Some(q) = quote {
+                if c == '\\' && q == '"' {
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+            } else if c == '"' || c == '\'' {
+                quote = Some(c);
+            } else if c == '=' || c == ':' {
+                delim = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let key_end = delim.unwrap_or(chars.len());
+        let lead_n = chars[..key_end].iter().take_while(|c| c.is_whitespace()).count();
+        let trail_n = chars[..key_end].iter().rev().take_while(|c| c.is_whitespace()).count();
+        let key_stop = key_end.saturating_sub(trail_n).max(lead_n);
+        let seg_text = |range: &[char]| -> String { range.iter().collect() };
+        if lead_n > 0 {
+            push_line_seg(&mut line_segs, "plain", &seg_text(&chars[..lead_n]));
+        }
+        if key_stop > lead_n {
+            push_line_seg(&mut line_segs, "ann", &seg_text(&chars[lead_n..key_stop]));
+        }
+        if key_stop < key_end {
+            push_line_seg(&mut line_segs, "plain", &seg_text(&chars[key_stop..key_end]));
+        }
+        let mut i = key_end;
+        if let Some(d) = delim {
+            push_line_seg(&mut line_segs, "plain", &seg_text(&chars[d..=d]));
+            i = d + 1;
+        }
+        let mut quote: Option<char> = None;
+        while i < chars.len() {
+            let c = chars[i];
+            if let Some(q) = quote {
+                push_line_seg(&mut line_segs, "str", &c.to_string());
+                i += 1;
+                if c == '\\' && q == '"' && i < chars.len() {
+                    push_line_seg(&mut line_segs, "str", &chars[i].to_string());
+                    i += 1;
+                } else if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if c == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+                push_line_seg(&mut line_segs, "com", &seg_text(&chars[i..]));
+                break;
+            }
+            if c == '"' || c == '\'' {
+                quote = Some(c);
+                push_line_seg(&mut line_segs, "str", &c.to_string());
+                i += 1;
+            } else if c.is_ascii_digit() {
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '.')) {
+                    i += 1;
+                }
+                push_line_seg(&mut line_segs, "num", &seg_text(&chars[start..i]));
+            } else if c.is_alphabetic() || c == '_' {
+                let start = i;
+                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-') {
+                    i += 1;
+                }
+                let word: String = chars[start..i].iter().collect();
+                let class = if matches!(
+                    word.to_ascii_lowercase().as_str(),
+                    "true" | "false" | "null" | "yes" | "no" | "on" | "off"
+                ) {
+                    "kw"
+                } else {
+                    "plain"
+                };
+                push_line_seg(&mut line_segs, class, &word);
+            } else {
+                push_line_seg(&mut line_segs, "plain", &c.to_string());
+                i += 1;
+            }
+        }
+        lines.push(line_segs);
+    }
+    lines
+}
+
+fn highlight_xml(content: &str) -> Vec<Vec<CodeSeg>> {
+    if content.is_empty() {
+        return Vec::new();
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum St {
+        Normal,
+        Comment,
+        Tag,
+        AttrStr(char),
+    }
+    let chars: Vec<char> = content.chars().collect();
+    let mut lines: Vec<Vec<CodeSeg>> = vec![Vec::new()];
+    let mut state = St::Normal;
+    let mut in_tag_name = false;
+    let mut i = 0usize;
+    let at = |idx: usize| -> Option<char> { chars.get(idx).copied() };
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\n' {
+            lines.push(Vec::new());
+            if matches!(state, St::AttrStr(_)) {
+                state = St::Tag;
+            }
+            i += 1;
+            continue;
+        }
+        match state {
+            St::Normal => {
+                if c == '<' && at(i + 1) == Some('!') && at(i + 2) == Some('-') && at(i + 3) == Some('-') {
+                    push_code_seg(&mut lines, "com", "<!--");
+                    i += 4;
+                    state = St::Comment;
+                } else if c == '<' {
+                    push_code_seg(&mut lines, "plain", "<");
+                    i += 1;
+                    state = St::Tag;
+                    in_tag_name = true;
+                } else {
+                    push_code_seg(&mut lines, "plain", &c.to_string());
+                    i += 1;
+                }
+            }
+            St::Comment => {
+                if c == '-' && at(i + 1) == Some('-') && at(i + 2) == Some('>') {
+                    push_code_seg(&mut lines, "com", "-->");
+                    i += 3;
+                    state = St::Normal;
+                } else {
+                    push_code_seg(&mut lines, "com", &c.to_string());
+                    i += 1;
+                }
+            }
+            St::Tag => {
+                if c == '>' {
+                    push_code_seg(&mut lines, "plain", ">");
+                    i += 1;
+                    state = St::Normal;
+                } else if c == '"' || c == '\'' {
+                    push_code_seg(&mut lines, "str", &c.to_string());
+                    i += 1;
+                    state = St::AttrStr(c);
+                } else if c.is_alphabetic() || c == '_' || c == ':' {
+                    let start = i;
+                    i += 1;
+                    while i < chars.len() && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '-' | ':' | '.')) {
+                        i += 1;
+                    }
+                    let text: String = chars[start..i].iter().collect();
+                    let class = if in_tag_name { "kw" } else { "ann" };
+                    push_code_seg(&mut lines, class, &text);
+                    in_tag_name = false;
+                } else {
+                    push_code_seg(&mut lines, "plain", &c.to_string());
+                    i += 1;
+                }
+            }
+            St::AttrStr(q) => {
+                push_code_seg(&mut lines, "str", &c.to_string());
+                i += 1;
+                if c == q {
+                    state = St::Tag;
+                }
+            }
+        }
+    }
+    if content.ends_with('\n') && lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutlineItem {
+    pub line: u32,
+    pub label: String,
+    pub detail: String,
+    pub icon: String,
+}
+
+/// Model symbols located in one source file, sorted by source line for the code viewer outline.
+pub fn file_outline(p: &Project, path: &str) -> Vec<OutlineItem> {
+    let mut items: Vec<OutlineItem> = Vec::new();
+    for e in &p.entities {
+        if e.file == path {
+            items.push(OutlineItem {
+                line: e.line,
+                label: e.name.clone(),
+                detail: format!("Entity · {}", e.table),
+                icon: "▣".into(),
+            });
+            for f in &e.fields {
+                if f.line > 0 {
+                    items.push(OutlineItem {
+                        line: f.line,
+                        label: format!("{}.{}", e.name, f.name),
+                        detail: format!("Field · {} · {}", f.ty, f.column),
+                        icon: "·".into(),
+                    });
+                }
+            }
+        }
+    }
+    for b in &p.beans {
+        if b.file == path {
+            items.push(OutlineItem {
+                line: b.line,
+                label: b.name.clone(),
+                detail: format!("{} · {}", b.stereotype, b.layer),
+                icon: stereotype_icon(b).into(),
+            });
+            for m in &b.methods {
+                if m.line > 0 {
+                    items.push(OutlineItem {
+                        line: m.line,
+                        label: format!("{}{}", b.name, m.signature),
+                        detail: format!("Method · returns {}", m.returns),
+                        icon: "ƒ".into(),
+                    });
+                }
+            }
+        }
+    }
+    for ep in &p.endpoints {
+        if ep.file == path {
+            items.push(OutlineItem {
+                line: ep.line,
+                label: format!("{} {}", ep.method, ep.path),
+                detail: format!("Endpoint · {}.{}()", ep.controller, ep.handler),
+                icon: "⇄".into(),
+            });
+        }
+    }
+    for msg in &p.messages {
+        if msg.file == path && msg.line > 0 {
+            items.push(OutlineItem {
+                line: msg.line,
+                label: format!("{} · {}", msg.kind, msg.channel),
+                detail: format!("{} · {}.{}()", msg.direction, msg.bean, msg.handler),
+                icon: "✦".into(),
+            });
+        }
+    }
+    items.sort_by(|a, b| a.line.cmp(&b.line).then_with(|| a.label.cmp(&b.label)));
+    items.dedup_by(|a, b| a.line == b.line && a.label == b.label);
+    items
 }
 
 pub const ENTITY_W: f64 = 264.0;
@@ -895,7 +1460,7 @@ mod tests {
     #[test]
     fn syntax_highlight_preserves_line_text_and_tokens() {
         let src = "package a;\n@RestController\n// note\npublic class C {\n  String s = \"hi\"; /* block\n  still */ int n = 42;\n}\n";
-        let lines = code_highlight_lines(src);
+        let lines = code_highlight_lines_for(src, CodeLang::Java);
         assert_eq!(lines.len(), src.lines().count());
         for (i, expected) in src.lines().enumerate() {
             let got: String = lines[i].iter().map(|seg| seg.text.as_str()).collect();
@@ -909,5 +1474,49 @@ mod tests {
         assert!(segs.iter().any(|(c, t)| *c == "str" && t.contains("hi")), "{segs:?}");
         assert!(lines[4].iter().any(|seg| seg.class == "com"), "block comment starts: {:?}", lines[4]);
         assert!(lines[5].iter().any(|seg| seg.class == "com"), "block comment continues: {:?}", lines[5]);
+    }
+
+    #[test]
+    fn highlights_sql_config_and_xml_without_losing_text() {
+        let sql = "SELECT id, 'it''s' FROM orders -- note\nWHERE name = \"select\";\n";
+        let lines = code_highlight_lines_for(sql, CodeLang::Sql);
+        assert_eq!(lines.len(), sql.lines().count());
+        for (i, expected) in sql.lines().enumerate() {
+            let got: String = lines[i].iter().map(|seg| seg.text.as_str()).collect();
+            assert_eq!(got, expected, "sql line {i}");
+        }
+        let segs: Vec<(&str, &str)> = lines.iter().flatten().map(|seg| (seg.class, seg.text.as_str())).collect();
+        assert!(segs.iter().any(|(c, t)| *c == "kw" && *t == "SELECT"), "{segs:?}");
+        assert!(segs.iter().any(|(c, t)| *c == "com" && t.contains("-- note")), "{segs:?}");
+        assert!(segs.iter().any(|(c, t)| *c == "str" && t.contains("it''s")), "{segs:?}");
+        assert!(segs.iter().any(|(c, t)| *c == "ann" && t.contains("select")), "{segs:?}");
+
+        let cfg = "# comment\nserver.port=9090\nname: \"a#b\" # tail\nfeature.enabled=true\n";
+        let lines = code_highlight_lines_for(cfg, CodeLang::Config);
+        assert_eq!(lines.len(), cfg.lines().count());
+        for (i, expected) in cfg.lines().enumerate() {
+            let got: String = lines[i].iter().map(|seg| seg.text.as_str()).collect();
+            assert_eq!(got, expected, "config line {i}");
+        }
+        let segs: Vec<(&str, &str)> = lines.iter().flatten().map(|seg| (seg.class, seg.text.as_str())).collect();
+        assert!(segs.iter().any(|(c, t)| *c == "com" && t.contains("# comment")), "{segs:?}");
+        assert!(segs.iter().any(|(c, t)| *c == "ann" && *t == "server.port"), "{segs:?}");
+        assert!(segs.iter().any(|(c, t)| *c == "num" && *t == "9090"), "{segs:?}");
+        assert!(segs.iter().any(|(c, t)| *c == "kw" && *t == "true"), "{segs:?}");
+        assert!(segs.iter().any(|(c, t)| *c == "str" && t.contains("a#b")), "{segs:?}");
+        assert!(segs.iter().any(|(c, t)| *c == "com" && t.contains("# tail")), "{segs:?}");
+
+        let xml = "<root attr=\"v\">\n  <!-- note -->\n  <item>text</item>\n</root>\n";
+        let lines = code_highlight_lines_for(xml, CodeLang::Xml);
+        assert_eq!(lines.len(), xml.lines().count());
+        for (i, expected) in xml.lines().enumerate() {
+            let got: String = lines[i].iter().map(|seg| seg.text.as_str()).collect();
+            assert_eq!(got, expected, "xml line {i}");
+        }
+        let segs: Vec<(&str, &str)> = lines.iter().flatten().map(|seg| (seg.class, seg.text.as_str())).collect();
+        assert!(segs.iter().any(|(c, t)| *c == "kw" && *t == "root"), "{segs:?}");
+        assert!(segs.iter().any(|(c, t)| *c == "ann" && *t == "attr"), "{segs:?}");
+        assert!(segs.iter().any(|(c, t)| *c == "str" && t.contains("v")), "{segs:?}");
+        assert!(segs.iter().any(|(c, t)| *c == "com" && t.contains("<!-- note -->")), "{segs:?}");
     }
 }

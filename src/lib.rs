@@ -5085,6 +5085,12 @@ mod tests {
         ui.until_contains("doc-area", "class Customer");
         ui.settle();
         assert!(ui.present(&format!("source-line-{line}")), "target source line is rendered");
+        assert!(ui.present("source-outline"), "source outline lists symbols in the file");
+        ui.set_value("source-goto-input", "1");
+        ui.click("source-goto-line");
+        ui.settle();
+        assert_eq!(HANDLE.read_untracked().state().source_line, 1, "go-to-line jumps in the open file");
+        assert!(ui.present("source-line-1"));
         // Step through an endpoint flow from the flow header.
         ui.click("nav-endpoints");
         ui.until_contains("doc-area", "AccountController.list()");

@@ -49,6 +49,7 @@ pub struct Entity {
 pub struct BeanMethod {
     pub name: String,
     pub signature: String,
+    pub line: u32,
     pub annotations: Vec<String>,
     pub returns: String,
 }
@@ -150,6 +151,7 @@ pub struct ConfigItem {
     pub key: String,
     pub value: String,
     pub file: String,
+    pub line: u32,
     pub category: String,
 }
 
