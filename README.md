@@ -5,6 +5,8 @@
 A local-first **aio-rs** desktop app (Rust views, Rust/WASM capable, packaged on Electron by aio-rs) that reads any Java,
 Java EE / Jakarta EE or Spring Boot project and turns it into an interactive visual model:
 
+![Javis desktop app — Overview of the Core Banking Ledger example](docs/screenshot.png)
+
 - **Left bar**: projects (built-in examples + scanned local folders) on top; aspect tabs below
   (Overview, Entities, ER & Database, Beans & DI, Endpoints, Flows, Messaging, Configuration,
   Dependencies, Source, Insights).
