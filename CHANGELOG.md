@@ -3,6 +3,43 @@
 All notable changes to Javis are documented here. Versions follow SemVer and
 match the git tags (`v<version>`).
 
+## [0.1.15] - 2026-12-22
+
+Tested against real projects (Spring PetClinic, its REST and microservices
+variants, Eclipse Cargo Tracker, Quarkus Super Heroes), not only the examples.
+
+### Fixed
+
+- Edits could damage source files: a file over 120 KB was written back cut
+  off, and a file changed since the scan was overwritten. Edits now write all
+  files or none, and only onto the content they were made from.
+- A class rename no longer touches another package's class of the same name,
+  such as Spring's `@Order`.
+- Entities with a mapped superclass were reported without an `@Id` and shown
+  without their inherited fields.
+- Beans injected through an interface, CDI beans, and Spring Data `Repository`
+  interfaces were missing from the bean graph and the flows.
+- Flows stopped at helper methods of the same class.
+- Quarkus projects got a Spring run command; multi-module builds showed one
+  module's dependencies; test classes, translations and SQL indexes appeared
+  as beans, settings and columns; `@PermitAll` counted as secured.
+- Graphs too large for the canvas were cut off on every side; bean column
+  titles did not line up with their columns.
+
+### Added
+
+- Folder dialog and drag and drop, search in file contents, Markdown/Mermaid
+  report, `curl` for endpoints, side panels that hide, editable run command,
+  live run log with exit detection.
+- Routes of OpenAPI-first projects, constants and `${...}` in routes and
+  topics, reactive messaging, scheduled jobs, embeddables, join tables, HTTP
+  clients, and five new insights.
+- Local projects are read again at start and after each edit.
+
+### Changed
+
+- aio-rs 0.8.2.
+
 ## [0.1.9] - 2026-12-17
 
 First public release.

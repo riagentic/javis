@@ -12,7 +12,16 @@ Java EE / Jakarta EE or Spring Boot project and turns it into an interactive vis
   Dependencies, Source, Insights).
 - **Center doc**: zoomable/pannable graphs, animated request sequence diagrams, code explorer, editable config rows.
 - **Right inspector**: contextual properties and editing for the current selection — rename entities/fields/beans/tables/columns,
-  toggle nullable/unique/generated, edit table/config values, jump to source, open endpoint flows.
+  toggle nullable/unique/generated, edit table/config values, jump to source, open endpoint flows, copy a `curl` call.
+
+## Use it on your project
+
+1. **Open folder** (Browse…, a typed path, or drop the folder on the window). Scanning only reads.
+2. Search names and code with `Ctrl K`; go back and forward with `Alt ←` / `Alt →`; hide the side panels with `Ctrl B` and `Ctrl I`.
+3. **Export report** saves the analysis as Markdown with Mermaid diagrams (tables, beans) for a wiki, a pull request or an AI
+   prompt. Configuration values are left out.
+
+Local projects are read again each time Javis starts and after every edit.
 
 ## Ten built-in enterprise examples
 
@@ -31,18 +40,29 @@ Each example is real Java source, config, build files and SQL embedded from `ass
 
 ## Analyzer (pure Rust, native + WASM)
 
-`src/analyzer.rs` parses Maven/Gradle builds, Java sources (annotations, classes, fields, methods, bodies),
-Spring/Jakarta annotations, JPA relations, JAX-RS/REST endpoints, Kafka/RabbitMQ/JMS producers & listeners,
-properties/YAML/persistence.xml configs and `schema.sql`, then derives tables/FKs, dependency-injection graph,
-request/sequence flows, insights and stats. No external parser crates, no I/O inside cell methods.
+`src/analyzer.rs` reads, with no external parser and no I/O inside cell methods:
+
+- **Builds**: Maven and Gradle, multi-module, with properties and managed versions resolved.
+- **Entities**: JPA/Hibernate, Panache, Spring Data documents; mapped superclasses, embeddables, single-table inheritance,
+  field or getter mappings, join tables; merged with `schema.sql`. Implicit names follow Spring or plain JPA.
+- **Beans**: Spring, CDI, EJB, HTTP clients (Feign, MicroProfile); an injected interface leads to the classes implementing it.
+- **Endpoints**: Spring MVC and JAX-RS, with constants, arrays, mappings on interfaces, and routes of OpenAPI-first projects.
+- **Messaging**: Kafka, RabbitMQ, JMS and reactive channels; topics from constants and `${...}` settings.
+- **Flows**: from endpoints, messages and scheduled jobs through helpers, services and repositories to the tables.
+- **Insights**: missing ids, eager collections, enums stored by position, circular dependencies, duplicate routes, secrets in
+  config files, schema changes at startup, unconnected channels.
+
+It reads source text, not compiled classes: code generated at build time and routes built at run time are not seen. Tests are
+listed under Source and kept out of the model. A scan reads up to 6000 files of up to 400 KB each and says when it stopped.
 
 ## Editing
 
 - Built-in examples: edits update the live analyzed model (persisted in the app store).
-- Local folders: rename/table/column/bean/config edits also patch source files on disk via effects (`src/lib.rs`).
-- Run & observe (local folders): launches the project's run command in its own process group with a log, shows status/log,
-  stops the process group safely (SIGTERM, then SIGKILL only if the same project-owned process survives), and checks the
-  configured server port for local health.
+- Local folders: edits also patch the source files. All files of an edit are written or none, and a file changed since the
+  scan is never overwritten: the edit is refused and the project read again. Class names used twice are refused.
+- Run & observe (local folders, Linux): starts the project's command (editable) in its own process group, shows its log live,
+  notices when it exits, stops the group safely (SIGTERM, then SIGKILL) and checks the server port. A started command
+  survives a restart of Javis.
 
 ## Run, test, build
 
