@@ -29,6 +29,7 @@ jobs:
       - run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb
-          curl -fsSL https://github.com/riagentic/aio-rs/releases/download/v0.8.2/install.sh | sh
+          version=$(sed -n '/^name = "aio-rs"$/{n;s/version = "\(.*\)"/\1/p}' Cargo.lock)
+          curl -fsSL "https://github.com/riagentic/aio-rs/releases/download/v$version/install.sh" | sh
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
