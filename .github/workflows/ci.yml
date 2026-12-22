@@ -1,0 +1,34 @@
+# Correctness only: format, clippy and tests on Linux.
+# Builds and releases are made locally.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - run: rustup component add clippy rustfmt
+      - run: cargo fmt --all --check
+      # The UI tests draw in the Electron runtime `ax setup` fetches; Chromium's sandbox needs user namespaces.
+      - run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb
+          curl -fsSL https://github.com/riagentic/aio-rs/releases/download/v0.8.2/install.sh | sh
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
