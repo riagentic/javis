@@ -1196,7 +1196,7 @@ pub const BEAN_H: f64 = 92.0;
 
 /// Layout beans grouped by layer columns. Returns positions in bean order, stage width/height.
 pub fn bean_layout(beans: &[Bean]) -> (Vec<(f64, f64)>, f64, f64) {
-    let layers = ["web", "service", "data", "messaging", "config", "component"];
+    let layers = ["web", "service", "data", "messaging", "client", "config", "component"];
     let present: Vec<&str> = layers.iter().copied().filter(|l| beans.iter().any(|b| b.layer == *l)).collect();
     let cols = present.len().max(1);
     let pad = 36.0;

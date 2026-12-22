@@ -676,7 +676,7 @@ pub fn BeansView(project: Project, search: String) -> View {
     let q = search;
     let sel = part(|s| &s.selection);
     let (pos, width, height) = bean_layout(&p.beans);
-    let layers = ["web", "service", "data", "messaging", "config", "component"];
+    let layers = ["web", "service", "data", "messaging", "client", "config", "component"];
     let present: Vec<&str> = layers.iter().copied().filter(|l| p.beans.iter().any(|b| b.layer == *l)).collect();
     let layer_headers: Vec<(String, f64, String)> = present
         .iter()

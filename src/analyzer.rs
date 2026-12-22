@@ -173,19 +173,28 @@ fn split_top(input: &str, sep: char) -> Vec<String> {
     out
 }
 
-fn snake_case(name: &str) -> String {
-    let mut out = String::new();
-    for (i, c) in name.chars().enumerate() {
-        if c.is_uppercase() {
-            if i > 0 && !out.ends_with('_') {
-                out.push('_');
-            }
-            out.push(c.to_ascii_lowercase());
-        } else {
-            out.push(c);
+/// Spring's physical naming (Hibernate's `CamelCaseToUnderscoresNamingStrategy`): `itemName` →
+/// `item_name`, while acronyms stay whole (`itemID` → `itemid`).
+pub(crate) fn snake_case(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len() + 4);
+    for (i, c) in chars.iter().enumerate() {
+        let boundary = i > 0
+            && c.is_uppercase()
+            && chars[i - 1].is_lowercase()
+            && chars.get(i + 1).is_some_and(|next| next.is_lowercase());
+        if boundary {
+            out.push('_');
         }
+        out.extend(c.to_lowercase());
     }
     out
+}
+
+/// The table or column name JPA derives when no annotation names it: Spring Boot converts to
+/// snake_case, other JPA runtimes keep the Java name.
+pub(crate) fn implicit_name(framework: &str, name: &str) -> String {
+    if framework.starts_with("Spring") { snake_case(name) } else { name.to_string() }
 }
 
 fn simple_type(ty: &str) -> String {
@@ -359,6 +368,8 @@ struct PField {
     anns: Vec<Ann>,
     static_field: bool,
     transient_field: bool,
+    /// Initializer source text (`"orders"` in `String TOPIC = "orders"`), empty when there is none.
+    init: String,
 }
 
 impl PField {
@@ -372,6 +383,8 @@ struct PMethod {
     name: String,
     returns: String,
     params: Vec<(String, String)>,
+    /// Annotated parameters: name and annotations.
+    param_anns: Vec<(String, Vec<Ann>)>,
     anns: Vec<Ann>,
     body: String,
     line: u32,
@@ -383,6 +396,8 @@ struct PType {
     kind: String,
     anns: Vec<Ann>,
     header: String,
+    /// Extended and implemented types: simple name and simple type arguments.
+    supers: Vec<(String, Vec<String>)>,
     fields: Vec<PField>,
     methods: Vec<PMethod>,
     line: u32,
@@ -397,6 +412,65 @@ impl PType {
     fn ann(&self, name: &str) -> Option<&Ann> {
         self.anns.iter().find(|a| a.name == name)
     }
+    /// The class it extends, if any.
+    fn superclass(&self) -> Option<&str> {
+        let h = self.header.trim_start();
+        let after = if h.starts_with('<') { &h[find_matching(h.as_bytes(), 0, b'<', b'>')? + 1..] } else { h };
+        (self.kind == "class" && after.trim_start().starts_with("extends"))
+            .then(|| self.supers.first().map(|(n, _)| n.as_str()))
+            .flatten()
+    }
+}
+
+/// Direct supertypes in a type header (`<T> extends Base<T> implements A, B<C>`).
+fn parse_supers(header: &str) -> Vec<(String, Vec<String>)> {
+    let b = header.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    let mut start: Option<usize> = None;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    while i < b.len() {
+        match b[i] {
+            b'<' | b'(' => depth += 1,
+            b'>' | b')' => depth -= 1,
+            _ if depth == 0 && is_ident(b[i]) => {
+                let (word, ni) = read_ident(b, i);
+                if word.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                if matches!(word.as_str(), "extends" | "implements" | "permits") {
+                    if let Some(s) = start.take() {
+                        spans.push((s, i));
+                    }
+                    if word != "permits" {
+                        start = Some(ni);
+                    }
+                }
+                i = ni;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if let Some(s) = start {
+        spans.push((s, header.len()));
+    }
+    spans
+        .iter()
+        .flat_map(|(s, e)| split_top(&header[*s..*e], ','))
+        .filter_map(|raw| {
+            let name = simple_type(&raw);
+            let args = match (raw.find('<'), raw.rfind('>')) {
+                (Some(lt), Some(gt)) if gt > lt => {
+                    split_top(&raw[lt + 1..gt], ',').iter().map(|a| simple_type(a)).collect()
+                }
+                _ => Vec::new(),
+            };
+            (!name.is_empty()).then_some((name, args))
+        })
+        .collect()
 }
 
 fn parse_param(raw: &str) -> Option<(String, String)> {
@@ -457,8 +531,13 @@ fn parse_method(decl: &[u8], anns: &[Ann], body: &str, base_offset: usize, src: 
     let close = find_matching(decl, paren, b'(', b')')?;
     let params_raw = String::from_utf8_lossy(&decl[paren + 1..close]).into_owned();
     let mut params = Vec::new();
+    let mut param_anns = Vec::new();
     for p in split_top(&params_raw, ',') {
         if let Some(parsed) = parse_param(&p) {
+            let (anns, _) = parse_annotations(p.trim().as_bytes(), 0);
+            if !anns.is_empty() {
+                param_anns.push((parsed.1.clone(), anns));
+            }
             params.push(parsed);
         }
     }
@@ -466,6 +545,7 @@ fn parse_method(decl: &[u8], anns: &[Ann], body: &str, base_offset: usize, src: 
         name,
         returns: if returns.is_empty() { "void".into() } else { returns },
         params,
+        param_anns,
         anns: anns.to_vec(),
         body: body.to_string(),
         line: line_of(src, base_offset),
@@ -506,6 +586,7 @@ fn parse_fields(decl: &[u8], anns: &[Ann], static_field: bool, transient_field: 
     let mut out = Vec::new();
     let Some(first) = parts.first() else { return out };
     let first = first.trim();
+    let init_of = |decl: &str| find_top_eq_str(decl).map(|eq| decl[eq + 1..].trim().to_string()).unwrap_or_default();
     let ft = match find_top_eq_str(first) {
         Some(eq) => first[..eq].trim(),
         None => first,
@@ -516,7 +597,15 @@ fn parse_fields(decl: &[u8], anns: &[Ann], static_field: bool, transient_field: 
     if name.is_empty() || ty.is_empty() || name.contains('(') {
         return out;
     }
-    out.push(PField { name, ty: ty.clone(), line, anns: anns.to_vec(), static_field, transient_field });
+    out.push(PField {
+        name,
+        ty: ty.clone(),
+        line,
+        anns: anns.to_vec(),
+        static_field,
+        transient_field,
+        init: init_of(first),
+    });
     for extra in parts.iter().skip(1) {
         let extra = extra.trim();
         let head = match find_top_eq_str(extra) {
@@ -532,6 +621,7 @@ fn parse_fields(decl: &[u8], anns: &[Ann], static_field: bool, transient_field: 
                 anns: anns.to_vec(),
                 static_field,
                 transient_field,
+                init: init_of(extra),
             });
         }
     }
@@ -578,9 +668,70 @@ fn is_modifier_word(w: &str) -> bool {
     )
 }
 
-fn parse_members(body: &[u8], base_offset: usize, src: &str) -> (Vec<PField>, Vec<PMethod>) {
+/// Parse a `class`/`interface`/`enum`/`record` declaration whose keyword starts at `i`.
+/// Returns the type, the types nested in it, and the offset after its body.
+fn parse_type_decl(
+    b: &[u8],
+    i: usize,
+    anns: Vec<Ann>,
+    base_offset: usize,
+    src: &str,
+) -> Option<(PType, Vec<PType>, usize)> {
+    let (kind, ki) = read_ident(b, i);
+    if !matches!(kind.as_str(), "class" | "interface" | "enum" | "record") {
+        return None;
+    }
+    let (name, ni) = read_ident(b, skip_ws(b, ki));
+    if name.is_empty() {
+        return None;
+    }
+    // header end `{` before `;`
+    let mut h = ni;
+    while h < b.len() && b[h] != b'{' {
+        if b[h] == b'"' || b[h] == b'\'' {
+            h = skip_literal(b, h);
+            continue;
+        }
+        // annotation arguments in a record header may hold braces
+        if b[h] == b'(' {
+            h = find_matching(b, h, b'(', b')')? + 1;
+            continue;
+        }
+        if b[h] == b';' {
+            return None;
+        }
+        h += 1;
+    }
+    if h >= b.len() {
+        return None;
+    }
+    let close = find_matching(b, h, b'{', b'}')?;
+    let header = String::from_utf8_lossy(&b[ni..h]).trim().to_string();
+    let line = line_of(src, base_offset + i);
+    let (mut fields, methods, nested) = parse_members(&b[h + 1..close], base_offset + h + 1, src);
+    if kind == "record"
+        && let Some(open) = header.find('(')
+        && let Some(end) = find_matching(header.as_bytes(), open, b'(', b')')
+    {
+        let components = split_top(&header[open + 1..end], ',').into_iter().filter_map(|raw| {
+            let raw = raw.trim().to_string();
+            let (anns, _) = parse_annotations(raw.as_bytes(), 0);
+            parse_param(&raw).map(|(ty, name)| PField { name, ty, line, anns, ..Default::default() })
+        });
+        fields.splice(0..0, components);
+    }
+    let supers = parse_supers(&header);
+    let ty =
+        PType { name, kind, anns, header, supers, fields, methods, line, file: String::new(), package: String::new() };
+    Some((ty, nested, close + 1))
+}
+
+type Members = (Vec<PField>, Vec<PMethod>, Vec<PType>);
+
+fn parse_members(body: &[u8], base_offset: usize, src: &str) -> Members {
     let mut fields = Vec::new();
     let mut methods = Vec::new();
+    let mut nested = Vec::new();
     let mut i = 0usize;
     while i < body.len() {
         i = skip_ws_semis(body, i);
@@ -616,6 +767,12 @@ fn parse_members(body: &[u8], base_offset: usize, src: &str) -> (Vec<PField>, Ve
         i = skip_ws(body, i);
         if i >= body.len() {
             break;
+        }
+        if let Some((ty, inner, next)) = parse_type_decl(body, i, anns.clone(), base_offset, src) {
+            nested.push(ty);
+            nested.extend(inner);
+            i = next;
+            continue;
         }
         if body[i] == b'<'
             && let Some(gt) = find_matching(body, i, b'<', b'>')
@@ -703,7 +860,7 @@ fn parse_members(body: &[u8], base_offset: usize, src: &str) -> (Vec<PField>, Ve
             i = start + 1;
         }
     }
-    (fields, methods)
+    (fields, methods, nested)
 }
 
 struct ParsedFile {
@@ -788,49 +945,17 @@ fn parse_java(path: &str, raw: &str) -> ParsedFile {
             i = wi;
             continue;
         }
-        if word == "class" || word == "interface" || word == "enum" || word == "record" {
-            let after_kw = skip_ws(b, wi);
-            let (name, ni) = read_ident(b, after_kw);
-            if name.is_empty() {
+        if matches!(word.as_str(), "class" | "interface" | "enum" | "record") {
+            let Some((ty, nested, next)) = parse_type_decl(b, i, std::mem::take(&mut pending), 0, &src) else {
                 i = wi;
                 continue;
-            }
-            // find header end `{` before `;`
-            let mut h = ni;
-            let mut header_end = None;
-            while h < b.len() {
-                if b[h] == b'"' || b[h] == b'\'' {
-                    h = skip_literal(b, h);
-                    continue;
-                }
-                if b[h] == b'{' {
-                    header_end = Some(h);
-                    break;
-                }
-                if b[h] == b';' {
-                    break;
-                }
-                h += 1;
-            }
-            let Some(open) = header_end else {
-                i = ni;
-                continue;
             };
-            let Some(close) = find_matching(b, open, b'{', b'}') else { break };
-            let header = String::from_utf8_lossy(&b[ni..open]).trim().to_string();
-            let (fields, methods) = parse_members(&b[open + 1..close], open + 1, &src);
-            types.push(PType {
-                name,
-                kind: word,
-                anns: std::mem::take(&mut pending),
-                header,
-                fields,
-                methods,
-                line: line_of(&src, i),
-                file: path.to_string(),
-                package: package.clone(),
-            });
-            i = close + 1;
+            for mut t in std::iter::once(ty).chain(nested) {
+                t.file = path.to_string();
+                t.package = package.clone();
+                types.push(t);
+            }
+            i = next;
             continue;
         }
         // unknown top-level token: skip statement
@@ -856,6 +981,127 @@ struct BuildInfo {
     group_id: String,
     artifact_id: String,
     dependencies: Vec<Dependency>,
+    /// Versions named in `<dependencyManagement>`: (group, artifact, version).
+    managed: Vec<(String, String, String)>,
+    properties: HashMap<String, String>,
+}
+
+/// Replace `${name}` with its property, following nested properties; unknown ones stay as written.
+fn resolve_props(value: &str, props: &HashMap<String, String>) -> String {
+    let mut out = value.to_string();
+    for _ in 0..5 {
+        let Some(start) = out.find("${") else { break };
+        let Some(end) = out[start..].find('}').map(|e| start + e) else { break };
+        let Some(v) = props.get(&out[start + 2..end]) else { break };
+        out = format!("{}{v}{}", &out[..start], &out[end + 1..]);
+    }
+    out
+}
+
+/// One project's build out of all its Maven / Gradle files: the root build names the project,
+/// every module adds its dependencies, and property versions are resolved.
+fn merge_builds(files: &[RawFile]) -> BuildInfo {
+    let mut found: Vec<(usize, &str, &RawFile)> = files
+        .iter()
+        .filter(|f| !is_test_path(&f.path))
+        .filter_map(|f| {
+            let name = f.path.rsplit('/').next().unwrap_or(&f.path);
+            matches!(name, "pom.xml" | "build.gradle" | "build.gradle.kts").then_some((
+                f.path.matches('/').count(),
+                name,
+                f,
+            ))
+        })
+        .collect();
+    // The build nearest the root leads; a Maven and a Gradle build side by side describe the same project.
+    found.sort_by_key(|(depth, name, _)| (*depth, *name == "pom.xml"));
+    let maven = found.first().is_some_and(|(_, name, _)| *name == "pom.xml");
+    let mut root = BuildInfo::default();
+    for (i, (_, _, f)) in found.iter().filter(|(_, name, _)| (*name == "pom.xml") == maven).enumerate() {
+        let info = if maven { parse_pom(&f.content) } else { parse_gradle(&f.content) };
+        if i == 0 {
+            root = info;
+            continue;
+        }
+        if root.framework.is_empty() {
+            root.framework = info.framework;
+        }
+        if root.framework_version.is_empty() {
+            root.framework_version = info.framework_version;
+        }
+        if root.java_version.is_empty() {
+            root.java_version = info.java_version;
+        }
+        root.dependencies.extend(info.dependencies);
+        root.managed.extend(info.managed);
+        for (k, v) in info.properties {
+            root.properties.entry(k).or_insert(v);
+        }
+    }
+    for f in files.iter().filter(|f| f.path.ends_with("gradle.properties")) {
+        for line in f.content.lines().filter(|l| !l.trim_start().starts_with('#')) {
+            if let Some((k, v)) = line.split_once('=') {
+                root.properties.entry(k.trim().to_string()).or_insert_with(|| v.trim().to_string());
+            }
+        }
+    }
+    let props = std::mem::take(&mut root.properties);
+    let managed: HashMap<(String, String), String> = root
+        .managed
+        .iter()
+        .map(|(g, a, v)| ((resolve_props(g, &props), resolve_props(a, &props)), resolve_props(v, &props)))
+        .collect();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut deps = Vec::new();
+    for mut d in std::mem::take(&mut root.dependencies) {
+        d.group = resolve_props(&d.group, &props);
+        d.artifact = resolve_props(&d.artifact, &props);
+        d.version = resolve_props(&d.version, &props);
+        if d.version.is_empty()
+            && let Some(v) = managed.get(&(d.group.clone(), d.artifact.clone()))
+        {
+            d.version = v.clone();
+        }
+        if seen.insert((d.group.clone(), d.artifact.clone())) {
+            deps.push(d);
+        }
+    }
+    root.dependencies = deps;
+    root.framework_version = resolve_props(&root.framework_version, &props);
+    root.java_version = normalize_java_version(&resolve_props(&root.java_version, &props));
+    root.group_id = resolve_props(&root.group_id, &props);
+    root.artifact_id = resolve_props(&root.artifact_id, &props);
+    root
+}
+
+/// The module folder a file belongs to, empty for the root one.
+fn module_of(path: &str) -> &str {
+    path.find("src/").map(|at| path[..at].trim_end_matches('/')).unwrap_or("")
+}
+
+/// Operations of the OpenAPI files in a project: (module, operationId, method, path).
+fn openapi_operations(files: &[RawFile]) -> Vec<(String, String, String, String)> {
+    let mut out = Vec::new();
+    for f in files.iter().filter(|f| f.path.ends_with(".yml") || f.path.ends_with(".yaml")) {
+        if is_test_path(&f.path) || !f.content.lines().take(5).any(|l| l.starts_with("openapi:")) {
+            continue;
+        }
+        let mut items = Vec::new();
+        parse_yaml(&f.path, &f.content, &mut items);
+        for c in items {
+            // paths./owners/{id}.get.operationId
+            let Some(op) = c.key.strip_prefix("paths.").and_then(|k| k.strip_suffix(".operationId")) else { continue };
+            let Some((path, verb)) = op.rsplit_once('.') else { continue };
+            out.push((module_of(&f.path).to_string(), c.value, verb.to_uppercase(), path.to_string()));
+        }
+    }
+    out
+}
+
+/// Test sources (`src/test`, `src/integrationTest`, `src/it`): listed in Source, kept out of the model.
+pub(crate) fn is_test_path(path: &str) -> bool {
+    let segs: Vec<&str> = path.split('/').collect();
+    segs.windows(2).any(|w| w[0] == "src" && (w[1] == "it" || w[1].to_ascii_lowercase().contains("test")))
 }
 
 fn xml_tag(block: &str, tag: &str) -> String {
@@ -995,7 +1241,37 @@ fn parse_pom(content: &str) -> BuildInfo {
             info.framework_version = pv;
         }
     }
+    if let Some(start) = content.find("<properties>")
+        && let Some(end) = content[start..].find("</properties>")
+    {
+        for chunk in content[start + "<properties>".len()..start + end].split("</") {
+            if let Some((name, value)) = chunk.rsplit_once('<').and_then(|(_, open)| open.split_once('>')) {
+                info.properties.insert(name.trim().to_string(), value.trim().to_string());
+            }
+        }
+    }
+    let version = xml_tag(&own, "version");
+    if !version.is_empty() {
+        info.properties.insert("project.version".into(), version);
+    }
+    // Managed entries only name versions; they are no dependencies of the project.
+    let direct = strip_xml_block(&strip_xml_block(content, "dependencyManagement"), "plugins");
     let mut rest = content;
+    while let Some(s) = rest.find("<dependency>") {
+        rest = &rest[s + "<dependency>".len()..];
+        let Some(e) = rest.find("</dependency>") else { break };
+        let block = &rest[..e];
+        let (g, a, v) = (xml_tag(block, "groupId"), xml_tag(block, "artifactId"), xml_tag(block, "version"));
+        if v.is_empty() {
+            continue;
+        }
+        if info.framework.is_empty() && g.contains("springframework.boot") {
+            info.framework = "Spring Boot".into();
+            info.framework_version = v.clone();
+        }
+        info.managed.push((g, a, v));
+    }
+    let mut rest = direct.as_str();
     while let Some(s) = rest.find("<dependency>") {
         rest = &rest[s + "<dependency>".len()..];
         let Some(e) = rest.find("</dependency>") else { break };
@@ -1179,13 +1455,61 @@ fn config_category(key: &str) -> String {
     }
 }
 
+/// Whether a file holds application settings: translations and tool settings are not configuration.
+fn is_settings_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let Some((stem, ext)) = name.rsplit_once('.') else { return false };
+    if is_test_path(path) {
+        return false;
+    }
+    let lower = stem.to_ascii_lowercase();
+    match ext {
+        "properties" => {
+            let translated = stem
+                .rsplit_once('_')
+                .is_some_and(|(_, tag)| tag.len() == 2 && tag.chars().all(|c| c.is_ascii_alphabetic()));
+            !translated
+                && !["messages", "validationmessages", "labels", "i18n"].iter().any(|p| lower.starts_with(p))
+                && !lower.contains("maven")
+                && !lower.contains("gradle")
+        }
+        "yml" | "yaml" => {
+            lower == "application"
+                || lower.starts_with("application-")
+                || lower == "bootstrap"
+                || lower.starts_with("bootstrap-")
+        }
+        _ => false,
+    }
+}
+
+/// Replace `${key}` / `${key:default}` with the configured value or the default.
+fn resolve_placeholders(value: &str, configs: &[ConfigItem]) -> String {
+    let mut out = value.to_string();
+    for _ in 0..5 {
+        let Some(start) = out.find("${") else { break };
+        let Some(end) = find_matching(out.as_bytes(), start + 1, b'{', b'}') else { break };
+        let inner = out[start + 2..end].to_string();
+        let (key, default) = inner.split_once(':').map(|(k, d)| (k, Some(d))).unwrap_or((&inner, None));
+        let found = configs.iter().find(|c| c.key == key).map(|c| c.value.as_str()).or(default);
+        let Some(v) = found else { break };
+        out = format!("{}{v}{}", &out[..start], &out[end + 1..]);
+    }
+    out
+}
+
 fn push_config(out: &mut Vec<ConfigItem>, file: &str, key: &str, value: &str, line: u32) {
     if key.is_empty() {
         return;
     }
     let val = value.trim().trim_matches('"').trim_matches('\'').to_string();
+    // YAML documents and lists may repeat a key: every row keeps its own id.
+    let mut id = format!("{file}:{key}");
+    if out.iter().rev().take_while(|c| c.file == file).any(|c| c.id == id) {
+        id = format!("{id}@{line}");
+    }
     out.push(ConfigItem {
-        id: format!("{file}:{key}"),
+        id,
         key: key.to_string(),
         value: val,
         file: file.to_string(),
@@ -1297,33 +1621,70 @@ fn strip_yaml_comment(s: &str) -> &str {
 }
 
 fn parse_yaml(file: &str, content: &str, out: &mut Vec<ConfigItem>) {
+    // (indent, key or `[index]`)
     let mut stack: Vec<(usize, String)> = Vec::new();
-    for (line_idx, line) in content.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "---" || trimmed.starts_with('-') {
-            continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-        let Some(colon) = yaml_mapping_colon(trimmed) else { continue };
-        let key = trimmed[..colon].trim().trim_matches('"').trim_matches('\'');
-        let value = strip_yaml_comment(trimmed[colon + 1..].trim());
-        while let Some((ind, _)) = stack.last() {
-            if *ind >= indent {
-                stack.pop();
-            } else {
-                break;
-            }
-        }
-        if value.is_empty() {
-            stack.push((indent, key.to_string()));
-        } else {
-            let mut full = String::new();
-            for (_, p) in &stack {
-                full.push_str(p);
+    let mut counters: HashMap<String, usize> = HashMap::new();
+    let mut block_scalar: Option<usize> = None;
+    let join = |stack: &[(usize, String)], key: &str| -> String {
+        let mut full = String::new();
+        for part in stack.iter().map(|(_, p)| p.as_str()).chain(std::iter::once(key)) {
+            if !full.is_empty() && !part.is_empty() && !part.starts_with('[') {
                 full.push('.');
             }
-            full.push_str(key);
-            push_config(out, file, &full, value, line_idx as u32 + 1);
+            full.push_str(part);
+        }
+        full
+    };
+    for (line_idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut indent = line.len() - line.trim_start().len();
+        // the text of a `key: |` block is a value, not more keys
+        if let Some(owner) = block_scalar {
+            if indent > owner {
+                continue;
+            }
+            block_scalar = None;
+        }
+        if trimmed == "---" {
+            stack.clear();
+            counters.clear();
+            continue;
+        }
+        let line_no = line_idx as u32 + 1;
+        let mut rest = trimmed;
+        while rest == "-" || rest.starts_with("- ") {
+            stack.retain(|(ind, seg)| *ind < indent || (*ind == indent && !seg.starts_with('[')));
+            let list = join(&stack, "");
+            let n = counters.entry(list).or_insert(0);
+            stack.push((indent, format!("[{n}]")));
+            *n += 1;
+            let after = rest[1..].trim_start();
+            indent += rest.len() - after.len();
+            rest = after;
+        }
+        if rest.is_empty() {
+            continue;
+        }
+        let Some(colon) = yaml_mapping_colon(rest) else {
+            if rest.len() != trimmed.len() {
+                push_config(out, file, &join(&stack, ""), strip_yaml_comment(rest), line_no);
+            }
+            continue;
+        };
+        let key = rest[..colon].trim().trim_matches('"').trim_matches('\'');
+        let value = strip_yaml_comment(rest[colon + 1..].trim());
+        while stack.last().is_some_and(|(ind, _)| *ind >= indent) {
+            stack.pop();
+        }
+        if value.starts_with(['|', '>']) {
+            block_scalar = Some(indent);
+        } else if value.is_empty() {
+            stack.push((indent, key.to_string()));
+        } else {
+            push_config(out, file, &join(&stack, key), value, line_no);
         }
     }
 }
@@ -1447,7 +1808,6 @@ pub(crate) fn detect_database(configs: &[ConfigItem]) -> (String, String) {
     let mut jndi_label: Option<String> = None;
     let mut dialect_label: Option<String> = None;
     let mut other_label: Option<String> = None;
-    let mut other_value = String::new();
     for c in configs {
         let k = c.key.to_ascii_lowercase();
         let v = c.value.to_ascii_lowercase();
@@ -1478,19 +1838,10 @@ pub(crate) fn detect_database(configs: &[ConfigItem]) -> (String, String) {
         }
         if label.is_some() && other_label.is_none() {
             other_label = label;
-            other_value = c.value.clone();
         }
     }
     let label = url_label.or(jndi_label).or(dialect_label).or(other_label).unwrap_or_default();
-    let chosen = if !url.is_empty() {
-        url
-    } else if !jndi.is_empty() {
-        jndi
-    } else if !dialect.is_empty() {
-        dialect
-    } else {
-        other_value
-    };
+    let chosen = [url, jndi, dialect].into_iter().find(|v| !v.is_empty()).unwrap_or_default();
     (label, chosen)
 }
 
@@ -1929,7 +2280,10 @@ fn parse_sql_schema(content: &str) -> Vec<Table> {
                 }
                 continue;
             }
-            if matches!(first_word, "key" | "index" | "check") {
+            if first_word.starts_with("index(")
+                || first_word.starts_with("key(")
+                || matches!(first_word, "key" | "index" | "check" | "fulltext" | "spatial" | "exclude")
+            {
                 continue;
             }
             let lead = body_p.len() - body_p.trim_start().len();
@@ -2012,7 +2366,12 @@ fn parse_sql_schema(content: &str) -> Vec<Table> {
 // ------------------------------------------------------------------ annotations helpers
 
 fn is_entity_ann(name: &str) -> bool {
-    name == "Entity" || name == "MappedSuperclass" || name == "Embeddable"
+    matches!(name, "Entity" | "MappedSuperclass" | "Embeddable" | "Document" | "Table")
+}
+
+/// Whether the entity has a table (or collection) of its own; mapped superclasses and embeddables do not.
+pub(crate) fn is_persistent(e: &Entity) -> bool {
+    !e.annotations.iter().any(|a| a == "@MappedSuperclass" || a == "@Embeddable")
 }
 
 fn relation_kind(name: &str) -> Option<&'static str> {
@@ -2038,6 +2397,8 @@ fn endpoint_ann(name: &str) -> Option<&'static str> {
         "PUT" => Some("PUT"),
         "DELETE" => Some("DELETE"),
         "PATCH" => Some("PATCH"),
+        "HEAD" => Some("HEAD"),
+        "OPTIONS" => Some("OPTIONS"),
         _ => None,
     }
 }
@@ -2076,9 +2437,29 @@ fn quoted_strings(s: &str) -> Vec<String> {
     out
 }
 
-/// Find a call like `receiver.method(` after `start` and return (receiver, method, arg_text, position).
+/// Calls in a body as `(receiver, method, position)`, in source order: `receiver.method(..)`,
+/// `this.field.method(..)` and `receiver::method`. A call on the class itself (`helper(..)`,
+/// `this.helper(..)`, `this::helper`) has an empty receiver.
 fn find_calls(body: &str) -> Vec<(String, String, usize)> {
     let b = body.as_bytes();
+    // `.name` / `::name` after `at`: (name, offset after it, whether it is called or referenced)
+    let member = |at: usize| -> Option<(String, usize, bool)> {
+        let p = skip_ws(b, at);
+        let reference = b[p.min(b.len())..].starts_with(b"::");
+        if !reference && b.get(p) != Some(&b'.') {
+            return None;
+        }
+        let mut at = skip_ws(b, p + if reference { 2 } else { 1 });
+        // explicit type arguments: Entity.<Entity>listAll()
+        if b.get(at) == Some(&b'<')
+            && let Some(close) = find_matching(b, at, b'<', b'>')
+        {
+            at = skip_ws(b, close + 1);
+        }
+        let (name, after) = read_ident(b, at);
+        let called = reference || b.get(skip_ws(b, after)) == Some(&b'(');
+        (!name.is_empty()).then_some((name, after, called))
+    };
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < b.len() {
@@ -2086,38 +2467,28 @@ fn find_calls(body: &str) -> Vec<(String, String, usize)> {
             i = skip_literal(b, i);
             continue;
         }
-        if b[i].is_ascii_alphabetic() || b[i] == b'_' || b[i] == b'$' {
-            if i > 0 && (is_ident(b[i - 1]) || b[i - 1] == b'.') {
-                i += 1;
-                continue;
-            }
-            let (recv, after_recv) = read_ident(b, i);
-            let dot = skip_ws(b, after_recv);
-            if dot < b.len() && b[dot] == b'.' {
-                let after_dot = skip_ws(b, dot + 1);
-                let (first, after_first) = read_ident(b, after_dot);
-                let next = skip_ws(b, after_first);
-                if !first.is_empty() {
-                    if next < b.len() && b[next] == b'(' {
-                        // this.helper(...) has no field receiver; plain receiver.method(...)
-                        if recv != "this" {
-                            out.push((recv, first, i));
-                        }
-                    } else if recv == "this" && next < b.len() && b[next] == b'.' {
-                        // this.field.method(...)
-                        let after2 = skip_ws(b, next + 1);
-                        let (method, after_method) = read_ident(b, after2);
-                        let paren = skip_ws(b, after_method);
-                        if !method.is_empty() && paren < b.len() && b[paren] == b'(' {
-                            out.push((first, method, i));
-                        }
-                    }
-                }
-            }
-            i = after_recv.max(i + 1);
+        if !(b[i].is_ascii_alphabetic() || b[i] == b'_' || b[i] == b'$') {
+            i += 1;
             continue;
         }
-        i += 1;
+        if i > 0 && (is_ident(b[i - 1]) || b[i - 1] == b'.' || b[i - 1] == b':' && i > 1 && b[i - 2] == b':') {
+            i += 1;
+            continue;
+        }
+        let (recv, after_recv) = read_ident(b, i);
+        match member(after_recv) {
+            Some((first, _, true)) if recv == "this" => out.push((String::new(), first, i)),
+            Some((first, _, true)) => out.push((recv, first, i)),
+            Some((first, after, false)) if recv == "this" => {
+                if let Some((method, _, true)) = member(after) {
+                    out.push((first, method, i));
+                }
+            }
+            Some(_) => {}
+            None if b.get(skip_ws(b, after_recv)) == Some(&b'(') => out.push((String::new(), recv, i)),
+            None => {}
+        }
+        i = after_recv.max(i + 1);
     }
     out
 }
@@ -2162,6 +2533,12 @@ struct DetectedSend {
     routing: String,
 }
 
+/// Whether a `@Resource` lookup names a JMS destination rather than a connection factory or datasource.
+fn is_destination(lookup: &str) -> bool {
+    let l = lookup.to_ascii_lowercase();
+    !l.contains("factory") && (l.contains("queue") || l.contains("topic") || l.contains("/jms/"))
+}
+
 /// Start of the receiver chain expression ending at `before.len()`, used to recognise
 /// chained sends like `context.createProducer().send(...)`.
 fn receiver_chain_start(before: &str) -> usize {
@@ -2184,7 +2561,7 @@ fn receiver_chain_start(before: &str) -> usize {
             }
             _ if depth > 0 => i -= 1,
             b';' | b'{' | b'}' | b'=' | b',' | b':' | b'?' | b'&' | b'|' | b'+' | b'-' | b'*' | b'/' | b'!' | b'<'
-            | b'>' | b'\n' => break,
+            | b'>' => break,
             _ => i -= 1,
         }
     }
@@ -2195,8 +2572,32 @@ fn receiver_chain_start(before: &str) -> usize {
 /// RabbitMQ `convertAndSend` and JMS `send`/`convertAndSend` on JMS-typed or producer
 /// receivers (including chained `context.createProducer().send(...)`), skipping Kafka
 /// and RabbitMQ receivers in the JMS pass and arbitrary fluent `.send(...)` chains.
-fn detect_message_sends(body: &str, field_type: &dyn Fn(&str) -> String, jms_queue: &str) -> Vec<DetectedSend> {
+///
+/// `value` reads a constant or configured field; a destination only known at run time is shown as `{name}`.
+fn detect_message_sends(
+    body: &str,
+    field_type: &dyn Fn(&str) -> String,
+    jms_queue: &str,
+    value: &dyn Fn(&str) -> Option<String>,
+) -> Vec<DetectedSend> {
     let mut out = Vec::new();
+    let destination = |expr: &str| -> Option<String> {
+        let mut expr = expr.trim().to_string();
+        // new ProducerRecord<>(TOPIC, key, event)
+        if expr.starts_with("new ")
+            && let Some(open) = expr.find('(')
+        {
+            expr = split_top(expr[open + 1..].trim_end_matches(')'), ',').first()?.trim().to_string();
+        }
+        if let Some(v) = value(&expr) {
+            return Some(v);
+        }
+        if let Some(q) = quoted_strings(&expr).into_iter().next() {
+            return Some(q);
+        }
+        let name = expr.strip_prefix("this.").unwrap_or(&expr);
+        (!name.is_empty() && name.bytes().all(|b| is_ident(b) || b == b'.')).then(|| format!("{{{name}}}"))
+    };
     for (recv, method, pos) in find_calls(body) {
         let recv_lower = recv.to_ascii_lowercase();
         let recv_ty = field_type(&recv).to_ascii_lowercase();
@@ -2204,19 +2605,18 @@ fn detect_message_sends(body: &str, field_type: &dyn Fn(&str) -> String, jms_que
         let is_rabbit = recv_lower.contains("rabbit") || recv_ty.contains("rabbit");
         if method == "send" && is_kafka {
             let args = call_args(body, pos);
-            if let Some(ch) = quoted_strings(&args).first() {
-                out.push(DetectedSend { pos, kind: "Kafka", channel: ch.clone(), routing: String::new() });
+            if let Some(channel) = split_top(&args, ',').first().and_then(|a| destination(a)) {
+                out.push(DetectedSend { pos, kind: "Kafka", channel, routing: String::new() });
             }
         } else if method == "convertAndSend" && is_rabbit {
             let args = call_args(body, pos);
-            let ss = quoted_strings(&args);
-            if let Some(ch) = ss.first() {
-                out.push(DetectedSend {
-                    pos,
-                    kind: "RabbitMQ",
-                    channel: ch.clone(),
-                    routing: ss.get(1).cloned().unwrap_or_default(),
-                });
+            let args = split_top(&args, ',');
+            // convertAndSend(queue, message) or (exchange, routingKey, message, ..)
+            if args.len() > 1
+                && let Some(channel) = destination(&args[0])
+            {
+                let routing = if args.len() > 2 { destination(&args[1]).unwrap_or_default() } else { String::new() };
+                out.push(DetectedSend { pos, kind: "RabbitMQ", channel, routing });
             }
         }
     }
@@ -2267,14 +2667,12 @@ fn detect_message_sends(body: &str, field_type: &dyn Fn(&str) -> String, jms_que
             } else {
                 String::new()
             };
-            let ss = quoted_strings(&args);
-            let ch = if !jms_queue.is_empty() {
-                jms_queue.to_string()
-            } else if let Some(first) = ss.first() {
-                first.clone()
-            } else {
-                String::new()
-            };
+            // send(queue, message) names its queue; send(message) goes to the injected one
+            let first = split_top(&args, ',').into_iter().next().unwrap_or_default();
+            let ch = value(&first)
+                .or_else(|| (!jms_queue.is_empty()).then(|| jms_queue.to_string()))
+                .or_else(|| destination(&first))
+                .unwrap_or_default();
             if !ch.is_empty() {
                 out.push(DetectedSend { pos, kind: "JMS", channel: ch, routing: String::new() });
             }
@@ -2282,6 +2680,45 @@ fn detect_message_sends(body: &str, field_type: &dyn Fn(&str) -> String, jms_que
     }
     out.sort_by_key(|s| s.pos);
     out
+}
+
+/// Broker and destination of a MicroProfile Reactive Messaging channel; `None` for an in-memory one.
+fn reactive_channel(name: &str, incoming: bool, configs: &[ConfigItem]) -> Option<(&'static str, String)> {
+    let prefix = format!("mp.messaging.{}.{name}.", if incoming { "incoming" } else { "outgoing" });
+    let read = |key: &str| {
+        configs.iter().find(|c| c.key == format!("{prefix}{key}")).map(|c| resolve_placeholders(&c.value, configs))
+    };
+    let connector = read("connector")?;
+    let kind = if connector.contains("rabbit") || connector.contains("amqp") {
+        "RabbitMQ"
+    } else if connector.contains("jms") {
+        "JMS"
+    } else {
+        "Kafka"
+    };
+    let target = ["topic", "queue.name", "exchange.name", "address", "destination"].iter().find_map(|k| read(k));
+    Some((kind, target.unwrap_or_else(|| name.to_string())))
+}
+
+/// `emitter.send(..)` on an injected `@Channel("name") Emitter`, by field or constructor parameter.
+fn emitter_sends(t: &PType, m: &PMethod, configs: &[ConfigItem]) -> Vec<DetectedSend> {
+    let channel_of = |recv: &str| -> Option<String> {
+        let field = t.fields.iter().find(|f| f.name == recv && f.ty.contains("Emitter"))?;
+        field.ann("Channel").and_then(|a| a.arg("value")).or_else(|| {
+            let ctor = t.methods.iter().filter(|c| c.name == t.name);
+            ctor.flat_map(|c| c.param_anns.iter())
+                .find(|(n, _)| n == recv)
+                .and_then(|(_, anns)| anns.iter().find(|a| a.name == "Channel").and_then(|a| a.arg("value")))
+        })
+    };
+    find_calls(&m.body)
+        .into_iter()
+        .filter(|(_, method, _)| method.starts_with("send"))
+        .filter_map(|(recv, _, pos)| {
+            let (kind, channel) = reactive_channel(&channel_of(&recv)?, false, configs)?;
+            Some(DetectedSend { pos, kind, channel, routing: String::new() })
+        })
+        .collect()
 }
 
 // ------------------------------------------------------------------ main analyzer
@@ -2344,121 +2781,123 @@ fn flow_push_message(steps: &mut Vec<FlowStep>, counter: &mut usize, send: &Dete
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn expand_calls(
-    bean: &str,
-    method: &str,
-    depth: usize,
-    visited: &mut HashSet<(String, String)>,
-    bean_by_name: &HashMap<String, &Bean>,
-    type_by_name: &HashMap<String, &PType>,
-    field_types: &HashMap<String, HashMap<String, String>>,
-    entities: &[Entity],
-    steps: &mut Vec<FlowStep>,
-    step_counter: &mut usize,
-) {
-    if depth > 4 || steps.len() > 24 {
-        return;
+/// Follows calls from one method through the injected beans, writing the steps of a flow.
+struct FlowTracer<'a> {
+    index: &'a TypeIndex<'a>,
+    beans: &'a HashMap<String, &'a Bean>,
+    field_types: &'a HashMap<String, HashMap<String, String>>,
+    entities: &'a [Entity],
+    configs: &'a [ConfigItem],
+    visited: HashSet<(String, String)>,
+    steps: Vec<FlowStep>,
+    counter: usize,
+}
+
+const MAX_FLOW_STEPS: usize = 40;
+
+impl FlowTracer<'_> {
+    fn step(&mut self, kind: &str, label: &str, detail: &str, file: &str, line: u32) {
+        flow_push_step(&mut self.steps, &mut self.counter, kind, label, detail, file, line);
     }
-    let Some(t) = type_by_name.get(bean) else { return };
-    let Some(m) = t.methods.iter().find(|m| m.name == method) else { return };
-    if m.body.is_empty() {
-        return;
+
+    fn table_of(&self, entity: &str) -> Option<String> {
+        self.entities.iter().find(|e| e.name == entity).map(|e| e.table.clone())
     }
-    let body = m.body.as_str();
-    let ft = field_types.get(bean);
-    let mut local_visited: HashSet<String> = HashSet::new();
-    let jms_queue = t
-        .fields
-        .iter()
-        .find_map(|f| {
-            f.ann("Resource").and_then(|r| r.arg("lookup")).filter(|v| v.contains("queue") || v.contains("topic"))
-        })
-        .unwrap_or_default();
-    let ftype = |recv: &str| -> String {
-        ft.and_then(|m| m.get(recv)).map(|s| simple_type(s).to_ascii_lowercase()).unwrap_or_default()
-    };
-    let detected = detect_message_sends(body, &ftype, &jms_queue);
-    let mut next_msg = 0usize;
-    for (recv, called, pos) in find_calls(body) {
-        while next_msg < detected.len() && detected[next_msg].pos <= pos {
-            flow_push_message(steps, step_counter, &detected[next_msg], &t.file, m.line);
-            next_msg += 1;
+
+    fn trace(&mut self, bean: &str, method: &str, depth: usize) {
+        if depth > 6 || self.steps.len() >= MAX_FLOW_STEPS || !self.visited.insert((bean.into(), method.into())) {
+            return;
         }
-        let recv_lower = recv.to_ascii_lowercase();
-        let type_lower = ftype(&recv);
-        if matches!(called.as_str(), "send" | "convertAndSend")
-            && (recv_lower.contains("kafka")
-                || type_lower.contains("kafka")
-                || recv_lower.contains("rabbit")
-                || type_lower.contains("rabbit")
-                || recv_lower.contains("jms")
-                || type_lower.contains("jms")
-                || recv_lower.contains("producer")
-                || type_lower.contains("messagesender")
-                || type_lower.contains("queuesender")
-                || type_lower.contains("topicsender"))
-        {
-            continue;
-        }
-        let Some(call_type) = ft.and_then(|m| m.get(&recv)).cloned() else { continue };
-        let Some(call_bean) = bean_by_name.get(&call_type) else { continue };
-        if call_type == bean {
-            continue;
-        }
-        let key = (call_type.clone(), called.clone());
-        if !local_visited.insert(format!("{}:{}", call_type, called)) {
-            continue;
-        }
-        let line = type_by_name
-            .get(&call_type)
-            .and_then(|ct| ct.methods.iter().find(|mm| mm.name == called).map(|mm| mm.line))
-            .unwrap_or(call_bean.line);
-        flow_push_step(
-            steps,
-            step_counter,
-            flow_layer_kind(&call_bean.layer),
-            &format!("{call_type}.{called}()"),
-            &format!("{} · {}", call_bean.stereotype, call_bean.description),
-            &call_bean.file,
-            line,
-        );
-        if call_bean.layer == "data" {
-            let target = if !call_bean.entity.is_empty() { call_bean.entity.clone() } else { "database".into() };
-            let table = entities
-                .iter()
-                .find(|e| e.name == target)
-                .map(|e| e.table.clone())
-                .unwrap_or_else(|| snake_case(&target));
-            let detail = if target == "database" {
-                format!("JPA / SQL query on {table}")
-            } else {
-                format!("JPA / SQL query on {target}")
+        let index = self.index;
+        let Some((t, m)) = index.get(bean).and_then(|t| index.method(t, method)) else { return };
+        let types = self.field_types.get(bean);
+        let jms_queue = t
+            .fields
+            .iter()
+            .find_map(|f| f.ann("Resource").and_then(|r| r.arg("lookup")).filter(|v| is_destination(v)))
+            .unwrap_or_default();
+        let ftype = |recv: &str| -> String {
+            types.and_then(|m| m.get(recv)).map(|s| simple_type(s).to_ascii_lowercase()).unwrap_or_default()
+        };
+        let value = |expr: &str| index.string_value(expr, t, 0).map(|v| resolve_placeholders(&v, self.configs));
+        let mut sends = detect_message_sends(&m.body, &ftype, &jms_queue, &value);
+        sends.extend(emitter_sends(t, m, self.configs));
+        sends.sort_by_key(|s| s.pos);
+        let mut sends = sends.into_iter().peekable();
+        let mut local: HashSet<(String, String)> = HashSet::new();
+        for (recv, called, pos) in find_calls(&m.body) {
+            while let Some(send) = sends.next_if(|s| s.pos <= pos) {
+                flow_push_message(&mut self.steps, &mut self.counter, &send, &t.file, m.line);
+            }
+            if self.steps.len() >= MAX_FLOW_STEPS {
+                return;
+            }
+            if recv.is_empty() {
+                // a helper of the class itself: its calls belong to this step
+                if called != t.name && called != m.name {
+                    self.trace(bean, &called, depth + 1);
+                }
+                continue;
+            }
+            let lower = ftype(&recv);
+            if called.starts_with("send") || called == "convertAndSend" {
+                let sender = format!("{} {lower}", recv.to_ascii_lowercase());
+                let brokers =
+                    ["kafka", "rabbit", "jms", "producer", "messagesender", "queuesender", "topicsender", "emitter"];
+                if brokers.iter().any(|b| sender.contains(b)) {
+                    continue;
+                }
+            }
+            let Some(target) = types.and_then(|m| m.get(&recv)).cloned() else {
+                // Panache active records call the database on the entity itself
+                let record = index.get(&recv).and_then(|e| e.superclass()).is_some_and(|p| p.starts_with("Panache"));
+                if record
+                    && let Some(table) = self.table_of(&recv)
+                    && local.insert((recv.clone(), called.clone()))
+                {
+                    self.step("db", &format!("DB · {table}"), &format!("{recv}.{called}()"), &t.file, m.line);
+                }
+                continue;
             };
-            flow_push_step(steps, step_counter, "db", &format!("DB · {table}"), &detail, &call_bean.file, line);
-            continue;
-        }
-        if call_bean.stereotype == "Configuration" {
-            continue;
-        }
-        if visited.insert(key) {
-            expand_calls(
-                &call_type,
-                &called,
-                depth + 1,
-                visited,
-                bean_by_name,
-                type_by_name,
-                field_types,
-                entities,
-                steps,
-                step_counter,
+            let Some(next) = self.beans.get(&target).copied() else {
+                let store = match lower.as_str() {
+                    "entitymanager" | "session" => "EntityManager",
+                    "jdbctemplate" | "namedparameterjdbctemplate" | "jdbcclient" | "jdbcoperations" => "JDBC",
+                    "mongotemplate" | "reactivemongotemplate" => "MongoDB",
+                    _ => continue,
+                };
+                let in_repository = self.beans.get(bean).is_some_and(|b| b.layer == "data");
+                if !in_repository && local.insert((target, called.clone())) {
+                    self.step("db", &format!("DB · {store}"), &format!("{recv}.{called}()"), &t.file, m.line);
+                }
+                continue;
+            };
+            if target == bean || !local.insert((target.clone(), called.clone())) {
+                continue;
+            }
+            let (file, line) = index
+                .get(&target)
+                .and_then(|ct| index.method(ct, &called))
+                .map(|(ct, cm)| (ct.file.clone(), cm.line))
+                .unwrap_or_else(|| (next.file.clone(), next.line));
+            self.step(
+                flow_layer_kind(&next.layer),
+                &format!("{target}.{called}()"),
+                &format!("{} · {}", next.stereotype, next.description),
+                &file,
+                line,
             );
+            if next.layer == "data" {
+                let entity = if next.entity.is_empty() { "database" } else { &next.entity };
+                let table = self.table_of(entity).unwrap_or_else(|| snake_case(entity));
+                self.step("db", &format!("DB · {table}"), &format!("JPA / SQL query on {entity}"), &file, line);
+            } else if next.stereotype != "Configuration" {
+                self.trace(&target, &called, depth + 1);
+            }
         }
-    }
-    while next_msg < detected.len() {
-        flow_push_message(steps, step_counter, &detected[next_msg], &t.file, m.line);
-        next_msg += 1;
+        for send in sends {
+            flow_push_message(&mut self.steps, &mut self.counter, &send, &t.file, m.line);
+        }
     }
 }
 
@@ -2492,9 +2931,404 @@ fn activation_property(args: &str, wanted: &str) -> Option<String> {
     None
 }
 
+/// Project types by simple name, with their inheritance.
+struct TypeIndex<'a> {
+    by_name: HashMap<&'a str, &'a PType>,
+}
+
+impl<'a> TypeIndex<'a> {
+    fn new(types: &'a [PType]) -> Self {
+        let mut by_name: HashMap<&str, &PType> = HashMap::new();
+        // Of one name, an entity wins, then an annotated class, then a plain one (a DTO, a nested builder).
+        let entities = types.iter().filter(|t| t.anns.iter().any(|a| is_entity_ann(&a.name)));
+        for t in entities.chain(types.iter().filter(|t| !t.anns.is_empty())).chain(types.iter()) {
+            by_name.entry(t.name.as_str()).or_insert(t);
+        }
+        Self { by_name }
+    }
+    fn get(&self, name: &str) -> Option<&'a PType> {
+        self.by_name.get(name).copied()
+    }
+    /// Superclasses found in the project, nearest first, and the first one that is not in it.
+    fn superclasses(&self, t: &'a PType) -> (Vec<&'a PType>, Option<&'a str>) {
+        let mut chain: Vec<&PType> = Vec::new();
+        let mut cur = t;
+        while let Some(parent) = cur.superclass() {
+            match self.get(parent) {
+                Some(p) if p.name != t.name && !chain.iter().any(|c| c.name == p.name) => {
+                    chain.push(p);
+                    cur = p;
+                }
+                Some(_) => break,
+                None => return (chain, Some(parent)),
+            }
+        }
+        (chain, None)
+    }
+    /// Every supertype found in the project, nearest first.
+    fn ancestors(&self, t: &'a PType) -> Vec<&'a PType> {
+        let mut out: Vec<&PType> = Vec::new();
+        let mut queue: Vec<&PType> = vec![t];
+        while let Some(cur) = queue.pop() {
+            for (name, _) in &cur.supers {
+                if let Some(p) = self.get(name)
+                    && p.name != t.name
+                    && !out.iter().any(|o| o.name == p.name)
+                {
+                    out.push(p);
+                    queue.insert(0, p);
+                }
+            }
+        }
+        out
+    }
+    /// A method of the type or, when it only inherits it, of the nearest supertype that has a body for it.
+    fn method(&self, t: &'a PType, name: &str) -> Option<(&'a PType, &'a PMethod)> {
+        let own = |t: &'a PType| t.methods.iter().find(|m| m.name == name).map(|m| (t, m));
+        let inherited = || self.ancestors(t).into_iter().filter_map(own).find(|(_, m)| !m.body.is_empty());
+        own(t).filter(|(_, m)| !m.body.is_empty()).or_else(inherited).or_else(|| own(t))
+    }
+    /// String constants and `@Value` fields: a literal, `CONST`, `Type.CONST` or a `+` of them.
+    fn string_value(&self, expr: &str, scope: &PType, depth: usize) -> Option<String> {
+        let expr = expr.trim();
+        if depth > 6 || expr.is_empty() {
+            return None;
+        }
+        let parts = split_top(expr, '+');
+        if parts.len() > 1 {
+            return parts.iter().map(|p| self.string_value(p, scope, depth + 1)).collect();
+        }
+        if expr.starts_with('"') {
+            return Some(unquote(expr));
+        }
+        if !expr.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.')) {
+            return None;
+        }
+        let expr = expr.strip_prefix("this.").unwrap_or(expr);
+        let segs: Vec<&str> = expr.split('.').collect();
+        let (owner, name) = match segs.as_slice() {
+            [name] => (Some(scope), *name),
+            [.., ty, name] => (self.get(ty), *name),
+            [] => return None,
+        };
+        let in_type = |t: &PType| -> Option<String> {
+            let f = t.fields.iter().find(|f| f.name == name)?;
+            if let Some(v) = f.ann("Value").and_then(|a| a.arg("value")) {
+                return Some(v);
+            }
+            if let Some(key) = f.ann("ConfigProperty").and_then(|a| a.arg("name")) {
+                return Some(format!("${{{key}}}"));
+            }
+            // an injected JMS destination
+            if let Some(name) = f.ann("Resource").and_then(|a| a.arg("lookup").or_else(|| a.arg("mappedName"))) {
+                return Some(name);
+            }
+            self.string_value(&f.init, t, depth + 1)
+        };
+        if let Some(v) = owner.and_then(in_type) {
+            return Some(v);
+        }
+        // `import static`: the name alone, when only one type declares it
+        if segs.len() == 1 && name.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit()) {
+            let mut found = self.by_name.values().filter_map(|t| in_type(t));
+            return found.next().filter(|_| found.next().is_none());
+        }
+        None
+    }
+    /// Annotation arguments with string constants replaced by their literals.
+    fn inline_constants(&self, args: &str, scope: &PType) -> String {
+        let literal = |v: &str| -> String {
+            let v = v.trim();
+            if v.starts_with('"') && split_top(v, '+').len() == 1 {
+                return v.to_string();
+            }
+            self.string_value(v, scope, 0).map(|s| format!("\"{s}\"")).unwrap_or_else(|| v.to_string())
+        };
+        split_top(args, ',')
+            .iter()
+            .map(|part| {
+                let (key, value) = match top_level_eq(part) {
+                    Some(eq) => (format!("{} = ", part[..eq].trim()), part[eq + 1..].trim()),
+                    None => (String::new(), part.trim()),
+                };
+                let list = value.strip_prefix('{').and_then(|v| v.strip_suffix('}'));
+                let value = match list {
+                    Some(inner) => {
+                        format!(
+                            "{{{}}}",
+                            split_top(inner, ',').iter().map(|v| literal(v)).collect::<Vec<_>>().join(", ")
+                        )
+                    }
+                    None => literal(value),
+                };
+                format!("{key}{value}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Generic repository supertypes (Spring Data, Panache, Jakarta Data): the first type argument is the entity.
+fn is_repository_base(name: &str) -> bool {
+    name == "Repository"
+        || name == "JpaSpecificationExecutor"
+        || name.starts_with("PanacheRepository")
+        || name.starts_with("PanacheMongoRepository")
+        || (name.ends_with("Repository")
+            && [
+                "Crud",
+                "Jpa",
+                "Paging",
+                "Mongo",
+                "R2dbc",
+                "Reactive",
+                "Elasticsearch",
+                "Cassandra",
+                "Neo4j",
+                "Redis",
+                "Basic",
+                "Revision",
+            ]
+            .iter()
+            .any(|p| name.contains(p)))
+}
+
+/// The bean type behind `Optional<X>`, `Provider<X>`, `List<X>`…, else the type itself.
+fn injected_type(ty: &str) -> String {
+    let base = simple_type(ty);
+    let wraps = matches!(
+        base.as_str(),
+        "List" | "Set" | "Collection" | "Instance" | "Provider" | "ObjectProvider" | "Optional" | "Lazy"
+    );
+    if wraps { generic_arg(ty) } else { base }
+}
+
+fn is_mapping_ann(name: &str) -> bool {
+    relation_kind(name).is_some()
+        || matches!(
+            name,
+            "Id" | "EmbeddedId"
+                | "Embedded"
+                | "Column"
+                | "JoinColumn"
+                | "GeneratedValue"
+                | "Transient"
+                | "JoinTable"
+                | "Enumerated"
+                | "ElementCollection"
+        )
+}
+
+/// Fields with their mapping annotations; the flag says they sit on the getter (JPA property access).
+fn mapped_fields(t: &PType) -> Vec<(PField, bool)> {
+    t.fields
+        .iter()
+        .map(|f| {
+            let mut f = f.clone();
+            if f.anns.iter().any(|a| is_mapping_ann(&a.name)) {
+                return (f, false);
+            }
+            let getter = t.methods.iter().find(|m| {
+                m.params.is_empty()
+                    && m.name
+                        .strip_prefix("get")
+                        .or_else(|| m.name.strip_prefix("is"))
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&f.name))
+            });
+            let anns: Vec<Ann> = getter
+                .map(|g| g.anns.iter().filter(|a| is_mapping_ann(&a.name)).cloned().collect())
+                .unwrap_or_default();
+            let on_getter = !anns.is_empty();
+            f.anns.extend(anns);
+            (f, on_getter)
+        })
+        .collect()
+}
+
+/// `@AttributeOverride(name = "x", column = @Column(name = "y"))` pairs of an embedded field.
+fn attribute_overrides(f: &PField) -> Vec<(String, String)> {
+    let single = |a: &Ann| -> Option<(String, String)> {
+        let column = a.arg("column")?;
+        let (cols, _) = parse_annotations(column.as_bytes(), 0);
+        Some((a.arg("name")?, cols.first()?.arg("name")?))
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    for a in &f.anns {
+        if a.name == "AttributeOverride" {
+            out.extend(single(a));
+        } else if a.name == "AttributeOverrides" {
+            let list = a.arg("value").unwrap_or_default();
+            for part in split_top(list.trim_start_matches('{').trim_end_matches('}'), ',') {
+                out.extend(parse_annotations(part.trim().as_bytes(), 0).0.first().and_then(single));
+            }
+        }
+    }
+    out
+}
+
+/// The columns an entity maps, inherited ones first and embedded ones expanded.
+fn entity_columns(
+    name: &str,
+    entities: &[Entity],
+    relations: &[Relation],
+    index: &TypeIndex,
+    framework: &str,
+    depth: usize,
+) -> Vec<TableColumn> {
+    let Some(e) = entities.iter().find(|e| e.name == name) else { return Vec::new() };
+    let mut columns: Vec<TableColumn> = Vec::new();
+    if depth > 6 {
+        return columns;
+    }
+    if !e.parent.is_empty() && entities.iter().any(|p| p.name == e.parent) {
+        columns.extend(entity_columns(&e.parent, entities, relations, index, framework, depth + 1));
+    }
+    columns.extend(e.inherited.iter().filter(|f| f.line == 0).map(scalar_column));
+    for f in &e.fields {
+        if let Some(r) = relations.iter().find(|r| r.from == e.name && r.field == f.name) {
+            // Relation fields are mapped as join columns, not as plain columns.
+            if r.kind == "ManyToOne" || (r.kind == "OneToOne" && r.owning) {
+                let target = entities.iter().find(|x| x.name == r.to);
+                let ty = target
+                    .and_then(|x| x.inherited.iter().chain(x.fields.iter()).find(|f| f.is_id))
+                    .map(|f| simple_type(&f.ty))
+                    .unwrap_or_else(|| "BIGINT".into());
+                columns.push(TableColumn {
+                    name: f.column.clone(),
+                    ty,
+                    pk: f.is_id,
+                    fk: target.map(|x| x.table.clone()).unwrap_or_else(|| implicit_name(framework, &r.to)),
+                    nullable: f.nullable,
+                    unique: f.unique,
+                });
+            }
+            continue;
+        }
+        if f.annotations.iter().any(|a| a == "@ElementCollection") {
+            continue;
+        }
+        let embedded =
+            entities.iter().find(|x| x.name == simple_type(&f.ty) && x.annotations.iter().any(|a| a == "@Embeddable"));
+        if let Some(part) = embedded {
+            let overrides = index
+                .get(&e.name)
+                .and_then(|t| t.fields.iter().find(|p| p.name == f.name))
+                .map(attribute_overrides)
+                .unwrap_or_default();
+            for mut c in entity_columns(&part.name, entities, relations, index, framework, depth + 1) {
+                let field = part.fields.iter().find(|pf| pf.column == c.name).map(|pf| pf.name.as_str());
+                if let Some((_, col)) = overrides.iter().find(|(attr, _)| Some(attr.as_str()) == field) {
+                    c.name = col.clone();
+                }
+                c.pk |= f.is_id;
+                columns.push(c);
+            }
+            continue;
+        }
+        columns.push(scalar_column(f));
+    }
+    let mut seen: HashSet<String> = HashSet::new();
+    columns.retain(|c| seen.insert(c.name.to_ascii_lowercase()));
+    columns
+}
+
+fn scalar_column(f: &Field) -> TableColumn {
+    TableColumn {
+        name: f.column.clone(),
+        ty: simple_type(&f.ty),
+        pk: f.is_id,
+        fk: String::new(),
+        nullable: f.nullable,
+        unique: f.unique,
+    }
+}
+
+/// First sentence-like paragraph of a README, its wrapped lines joined: no headings, badges, images,
+/// quotes or HTML; links keep their text.
+fn readme_summary(readme: &str) -> String {
+    let mut fenced = false;
+    let mut paragraphs: Vec<String> = vec![String::new()];
+    for line in readme.lines() {
+        let l = line.trim();
+        if l.starts_with("```") {
+            fenced = !fenced;
+        }
+        let markup = l.starts_with(['#', '-', '*', '>', '<', '|', '=', '!', '`']) && !l.starts_with("**");
+        if fenced || l.is_empty() || markup || l.starts_with("[!") {
+            paragraphs.push(String::new());
+            continue;
+        }
+        let mut rest = l;
+        let mut out = String::new();
+        while let Some(open) = rest.find('[') {
+            let Some(mid) = rest[open..].find("](").map(|m| open + m) else { break };
+            let Some(close) = rest[mid..].find(')').map(|c| mid + c) else { break };
+            out.push_str(&rest[..open]);
+            out.push_str(&rest[open + 1..mid]);
+            rest = &rest[close + 1..];
+        }
+        out.push_str(rest);
+        if let Some(p) = paragraphs.last_mut() {
+            if !p.is_empty() {
+                p.push(' ');
+            }
+            p.push_str(&out.replace("**", "").replace('`', ""));
+        }
+    }
+    let prose = |p: &&String| p.split_whitespace().count() > 3 && !p.ends_with(':');
+    let best = paragraphs.iter().filter(prose).find(|p| p.ends_with('.')).or_else(|| paragraphs.iter().find(prose));
+    let text = best.cloned().unwrap_or_default();
+    // a long introduction ends at a sentence
+    match text.char_indices().nth(320) {
+        Some((cut, _)) => {
+            text[..cut].rfind(". ").map(|end| text[..=end].to_string()).unwrap_or(format!("{}…", &text[..cut]))
+        }
+        None => text,
+    }
+}
+
+/// The command that starts a project in development, from its build and wrapper scripts.
+fn default_run_command(framework: &str, build: &BuildInfo, packaging: &str, main_file: &str, wrapper: bool) -> String {
+    let module = main_file.split_once("/src/main/").map(|(m, _)| m).unwrap_or("");
+    let has = |needle: &str| build.dependencies.iter().any(|d| d.artifact.contains(needle));
+    match build.build_tool.as_str() {
+        "Gradle" => {
+            let tool = if wrapper { "./gradlew" } else { "gradle" };
+            let task = match framework {
+                "Spring Boot" => "bootRun",
+                "Quarkus" => "quarkusDev",
+                _ => "run",
+            };
+            if module.is_empty() {
+                format!("{tool} {task}")
+            } else {
+                format!("{tool} :{}:{task}", module.replace('/', ":"))
+            }
+        }
+        "Maven" => {
+            let tool = if wrapper { "./mvnw" } else { "mvn" };
+            let tool = if module.is_empty() { tool.to_string() } else { format!("{tool} -pl {module}") };
+            match framework {
+                "Quarkus" => format!("{tool} quarkus:dev"),
+                "Spring Boot" => format!("{tool} spring-boot:run"),
+                _ if has("payara-micro") => format!("{tool} package payara-micro:start"),
+                "Jakarta EE" => {
+                    format!("{tool} package && cp target/*.{packaging} ~/opt/wildfly/standalone/deployments/")
+                }
+                _ => format!("{tool} compile exec:java"),
+            }
+        }
+        _ => String::new(),
+    }
+}
+
 pub fn analyze_project(id: String, name: String, path: String, source: String, raw_files: Vec<RawFile>) -> Project {
     let mut files = raw_files;
     files.sort_by(|a, b| a.path.cmp(&b.path));
+    let has_file = |files: &[RawFile], name: &str| files.iter().any(|f| f.path == name);
+    let (mvnw, gradlew) = (has_file(&files, "mvnw"), has_file(&files, "gradlew"));
+    // Wrapper scripts only say how the project is started.
+    files.retain(|f| f.path != "mvnw" && f.path != "gradlew");
 
     // ---------- source files
     let mut source_files: Vec<SourceFile> = Vec::new();
@@ -2519,58 +3353,35 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
         };
         let lines = f.content.lines().count() as u32;
         total_loc += lines;
-        let content: String = if f.content.len() > 120_000 {
-            let mut end = 120_000;
-            while !f.content.is_char_boundary(end) && end > 0 {
-                end -= 1;
-            }
-            f.content[..end].to_string()
-        } else {
-            f.content.clone()
-        };
         source_files.push(SourceFile {
             path: f.path.clone(),
             kind: kind.to_string(),
             lines,
             size: f.content.len() as u32,
-            content,
+            content: f.content.clone(),
         });
     }
 
     // ---------- build metadata
-    let mut build = BuildInfo::default();
-    for f in &files {
-        let file_name = f.path.rsplit('/').next().unwrap_or(&f.path);
-        if file_name == "pom.xml" && build.build_tool.is_empty() {
-            build = parse_pom(&f.content);
-        } else if (file_name == "build.gradle" || file_name == "build.gradle.kts") && build.build_tool.is_empty() {
-            build = parse_gradle(&f.content);
-        }
-    }
+    let build = merge_builds(&files);
 
     // ---------- configs
     let mut configs: Vec<ConfigItem> = Vec::new();
-    let mut readme = String::new();
     let mut sql_schema = String::new();
-    for f in &files {
+    let readme = files
+        .iter()
+        .filter(|f| f.path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case("readme.md")))
+        .min_by_key(|f| f.path.matches('/').count())
+        .map(|f| f.content.as_str())
+        .unwrap_or_default();
+    for f in files.iter().filter(|f| !is_test_path(&f.path)) {
         let file_name = f.path.rsplit('/').next().unwrap_or(&f.path);
-        let ext = f.path.rsplit('.').next().unwrap_or("").to_lowercase();
-        if file_name == "README.md" && readme.is_empty() {
-            readme = f.content.clone();
-        }
-        if file_name == "application.properties"
-            || (ext == "properties" && !file_name.contains("maven"))
-            || file_name == "microprofile-config.properties"
-        {
-            parse_properties(&f.path, &f.content, &mut configs);
-        } else if (file_name == "application.yml"
-            || file_name == "application.yaml"
-            || file_name.starts_with("application-")
-            || file_name == "bootstrap.yml"
-            || file_name == "bootstrap.yaml")
-            && (ext == "yml" || ext == "yaml")
-        {
-            parse_yaml(&f.path, &f.content, &mut configs);
+        if is_settings_file(&f.path) {
+            if file_name.ends_with(".properties") {
+                parse_properties(&f.path, &f.content, &mut configs);
+            } else {
+                parse_yaml(&f.path, &f.content, &mut configs);
+            }
         } else if file_name == "persistence.xml" {
             parse_persistence_xml(&f.path, &f.content, &mut configs);
         } else if file_name.ends_with(".sql") {
@@ -2580,14 +3391,24 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
             sql_schema.push_str(&f.content);
         }
     }
-    let (database, db_url) = detect_database(&configs);
-    let server_port = configs
+    let (mut database, db_url) = detect_database(&configs);
+    if database.is_empty() {
+        // No datasource configured: the driver says it, a real server before an in-memory one.
+        let drivers: Vec<String> = build
+            .dependencies
+            .iter()
+            .filter(|d| d.scope != "test")
+            .filter_map(|d| db_label(&d.artifact.to_ascii_lowercase()))
+            .collect();
+        database = drivers.iter().find(|d| *d != "H2").or(drivers.first()).cloned().unwrap_or_default();
+    }
+    let mut server_port = configs
         .iter()
         .find(|c| {
             let k = c.key.to_ascii_lowercase();
             k == "server.port" || k == "quarkus.http.port"
         })
-        .map(|c| c.value.clone())
+        .map(|c| resolve_placeholders(&c.value, &configs))
         .unwrap_or_default();
     let mut framework = build.framework.clone();
     if framework.is_empty() {
@@ -2598,7 +3419,7 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
     let mut parsed: Vec<ParsedFile> = Vec::new();
     let mut all_imports: Vec<String> = Vec::new();
     for f in &files {
-        if f.path.ends_with(".java") {
+        if f.path.ends_with(".java") && !is_test_path(&f.path) {
             let pf = parse_java(&f.path, &f.content);
             for imp in &pf.imports {
                 all_imports.push(imp.clone());
@@ -2612,6 +3433,28 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
             all_types.push(t.clone());
         }
     }
+
+    // Routes, topics and tables are often named by constants: read them as their literals.
+    let inlined: Vec<PType> = {
+        let index = TypeIndex::new(&all_types);
+        let inline = |anns: &mut Vec<Ann>, scope: &PType| {
+            for a in anns.iter_mut().filter(|a| !a.args.is_empty()) {
+                a.args = index.inline_constants(&a.args, scope);
+            }
+        };
+        all_types
+            .iter()
+            .map(|t| {
+                let mut out = t.clone();
+                inline(&mut out.anns, t);
+                out.fields.iter_mut().for_each(|f| inline(&mut f.anns, t));
+                out.methods.iter_mut().for_each(|m| inline(&mut m.anns, t));
+                out
+            })
+            .collect()
+    };
+    let all_types = inlined;
+    let index = TypeIndex::new(&all_types);
 
     let has_ann_any = |name: &str| all_types.iter().any(|t| t.has_ann(name));
     let has_import = |needle: &str| all_imports.iter().any(|i| i.contains(needle));
@@ -2667,25 +3510,44 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
 
     // ---------- main class / run command
     let mut main_class = String::new();
+    let mut main_file = String::new();
     for t in &all_types {
-        let has_main = t.methods.iter().any(|m| m.name == "main");
-        if t.has_ann("SpringBootApplication") || has_main {
+        let boots = t.has_ann("SpringBootApplication") || t.has_ann("QuarkusMain");
+        if boots || t.methods.iter().any(|m| m.name == "main") {
             main_class = if t.package.is_empty() { t.name.clone() } else { format!("{}.{}", t.package, t.name) };
-            if t.has_ann("SpringBootApplication") {
+            main_file = t.file.clone();
+            if boots {
                 break;
             }
         }
     }
     let packaging = if build.packaging.is_empty() { "jar".into() } else { build.packaging.clone() };
-    let run_command = if framework == "Jakarta EE" || packaging == "war" {
-        "mvn package && cp target/*.war ~/opt/wildfly/standalone/deployments/".into()
-    } else if build.build_tool == "Gradle" {
-        "./gradlew bootRun".into()
-    } else if build.build_tool == "Maven" {
-        "./mvnw spring-boot:run".into()
-    } else {
-        "java -jar target/app.jar".into()
-    };
+    let wrapper = if build.build_tool == "Gradle" { gradlew } else { mvnw };
+    let run_command = default_run_command(&framework, &build, &packaging, &main_file, wrapper);
+    let serves_http = |names: &[&str]| build.dependencies.iter().any(|d| names.iter().any(|n| d.artifact.contains(n)));
+    if server_port.is_empty()
+        && ((framework == "Spring Boot" && serves_http(&["starter-web", "starter-jersey"]))
+            || (framework == "Quarkus" && serves_http(&["quarkus-rest", "resteasy", "quarkus-undertow", "vertx-http"])))
+    {
+        server_port = "8080".into();
+    }
+    // Every route sits under this: the servlet context, the Quarkus root or the JAX-RS application.
+    let base_path = configs
+        .iter()
+        .find(|c| {
+            matches!(
+                c.key.as_str(),
+                "server.servlet.context-path"
+                    | "spring.webflux.base-path"
+                    | "quarkus.http.root-path"
+                    | "quarkus.rest.path"
+            )
+        })
+        .map(|c| resolve_placeholders(&c.value, &configs))
+        .or_else(|| all_types.iter().find_map(|t| t.ann("ApplicationPath").and_then(|a| a.arg("value"))))
+        .map(|p| join_path(&p, ""))
+        .filter(|p| p != "/")
+        .unwrap_or_default();
 
     // ---------- entities + relations
     let mut entities: Vec<Entity> = Vec::new();
@@ -2694,10 +3556,26 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
         if !t.anns.iter().any(|a| is_entity_ann(&a.name)) {
             continue;
         }
-        let table =
-            t.ann("Table").and_then(|a| a.arg("name")).filter(|s| !s.is_empty()).unwrap_or_else(|| snake_case(&t.name));
+        let named = |t: &PType| {
+            t.ann("Table")
+                .and_then(|a| a.arg("name").or_else(|| a.arg("value")))
+                .or_else(|| t.ann("Document").and_then(|a| a.arg("collection").or_else(|| a.arg("value"))))
+                .filter(|s| !s.is_empty())
+        };
+        let default_table = |t: &PType| {
+            let logical = t.ann("Entity").and_then(|a| a.arg("name")).filter(|s| !s.is_empty());
+            implicit_name(&framework, logical.as_deref().unwrap_or(&t.name))
+        };
+        let (chain, external_base) = index.superclasses(t);
+        // Single-table inheritance (the JPA default) keeps subclasses in the root entity's table.
+        let root = chain.iter().rfind(|p| p.has_ann("Entity")).filter(|root| {
+            !root.ann("Inheritance").is_some_and(|a| a.args.contains("JOINED") || a.args.contains("TABLE_PER_CLASS"))
+        });
+        let table = named(t)
+            .or_else(|| root.map(|r| named(r).unwrap_or_else(|| default_table(r))))
+            .unwrap_or_else(|| default_table(t));
         let mut fields: Vec<Field> = Vec::new();
-        for f in &t.fields {
+        for (f, on_getter) in &mapped_fields(t) {
             if f.anns.iter().any(|a| a.name == "Transient") {
                 continue;
             }
@@ -2705,15 +3583,21 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
                 continue;
             }
             let col = f.ann("Column");
-            let mut column =
-                col.and_then(|a| a.arg("name")).filter(|s| !s.is_empty()).unwrap_or_else(|| snake_case(&f.name));
+            let mut column = col
+                .and_then(|a| a.arg("name"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| implicit_name(&framework, &f.name));
             let mut rel_owns_column = false;
             if let Some((a, kind)) = f.anns.iter().find_map(|a| relation_kind(&a.name).map(|k| (a, k))) {
                 let mapped_by = a.arg("mappedBy").unwrap_or_default();
                 if kind == "ManyToOne" || (kind == "OneToOne" && mapped_by.is_empty()) {
                     rel_owns_column = true;
                     let join_column = f.ann("JoinColumn").and_then(|j| j.arg("name")).unwrap_or_default();
-                    column = if !join_column.is_empty() { join_column } else { format!("{}_id", snake_case(&f.name)) };
+                    column = if !join_column.is_empty() {
+                        join_column
+                    } else {
+                        format!("{}_id", implicit_name(&framework, &f.name))
+                    };
                 }
             }
             let is_id = f.anns.iter().any(|a| a.name == "Id" || a.name == "EmbeddedId");
@@ -2733,6 +3617,7 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
                 nullable,
                 unique,
                 length,
+                on_getter: *on_getter,
                 annotations: f.anns.iter().map(|a| a.label()).collect(),
             });
             for a in &f.anns {
@@ -2772,57 +3657,57 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
             package: t.package.clone(),
             file: t.file.clone(),
             line: t.line,
+            parent: t.superclass().unwrap_or_default().to_string(),
+            inherited: match external_base {
+                // Panache and Spring Data base classes bring their own generated id.
+                Some("PanacheEntity" | "PanacheMongoEntity" | "AbstractPersistable" | "AbstractAuditable") => {
+                    vec![Field {
+                        name: "id".into(),
+                        ty: "Long".into(),
+                        column: "id".into(),
+                        is_id: true,
+                        generated: true,
+                        ..Default::default()
+                    }]
+                }
+                _ => Vec::new(),
+            },
             fields,
             annotations: t.anns.iter().map(|a| a.label()).collect(),
         });
     }
+    // Inherited fields, root class first: each class adds what it declares itself.
+    let own: HashMap<String, (Vec<Field>, Vec<Field>)> =
+        entities.iter().map(|e| (e.name.clone(), (e.inherited.clone(), e.fields.clone()))).collect();
+    for e in &mut entities {
+        let Some(t) = index.get(&e.name) else { continue };
+        let mut inherited: Vec<Field> = Vec::new();
+        for p in index.superclasses(t).0.iter().rev() {
+            if let Some((external, declared)) = own.get(&p.name) {
+                inherited.extend(external.iter().chain(declared).cloned());
+            }
+        }
+        inherited.append(&mut e.inherited);
+        e.inherited = inherited;
+    }
+    unique_ids(entities.iter_mut().map(|e| (&mut e.id, e.package.as_str())));
     let entity_names: HashSet<String> = entities.iter().map(|e| e.name.clone()).collect();
     relations.retain(|r| entity_names.contains(&r.to) || !r.to.is_empty());
 
     // ---------- tables: entities + SQL schema
     let mut tables: Vec<Table> = Vec::new();
-    for e in &entities {
-        let mut columns = Vec::new();
-        for f in &e.fields {
-            let rel = relations.iter().find(|r| r.from == e.name && r.field == f.name);
-            if let Some(r) = rel {
-                // Relation fields are mapped as join columns, not as plain columns.
-                if r.kind == "ManyToOne" || (r.kind == "OneToOne" && r.owning) {
-                    let target_table = entities
-                        .iter()
-                        .find(|x| x.name == r.to)
-                        .map(|x| x.table.clone())
-                        .unwrap_or_else(|| snake_case(&r.to));
-                    let col_name = if !r.join_column.is_empty() {
-                        r.join_column.clone()
-                    } else {
-                        format!("{}_id", snake_case(&f.name))
-                    };
-                    let target_ty = entities
-                        .iter()
-                        .find(|x| x.name == r.to)
-                        .and_then(|x| x.fields.iter().find(|f| f.is_id))
-                        .map(|f| simple_type(&f.ty))
-                        .unwrap_or_else(|| "BIGINT".into());
-                    columns.push(TableColumn {
-                        name: col_name,
-                        ty: target_ty,
-                        pk: false,
-                        fk: target_table,
-                        nullable: f.nullable,
-                        unique: f.unique,
-                    });
+    for e in entities.iter().filter(|e| is_persistent(e)) {
+        let columns = entity_columns(&e.name, &entities, &relations, &index, &framework, 0);
+        if let Some(shared) = tables.iter_mut().find(|t| t.name.eq_ignore_ascii_case(&e.table)) {
+            for c in columns {
+                if !shared.columns.iter().any(|x| x.name.eq_ignore_ascii_case(&c.name)) {
+                    shared.columns.push(c);
                 }
-                continue;
             }
-            columns.push(TableColumn {
-                name: f.column.clone(),
-                ty: simple_type(&f.ty),
-                pk: f.is_id,
-                fk: String::new(),
-                nullable: f.nullable,
-                unique: f.unique,
-            });
+            if e.parent.is_empty() || !entities.iter().any(|p| p.name == e.parent && is_persistent(p)) {
+                shared.entity = e.name.clone();
+            }
+            continue;
         }
         tables.push(Table {
             id: format!("table:{}", e.table),
@@ -2832,9 +3717,54 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
             source: "JPA".into(),
         });
     }
+    // Join tables have no entity of their own.
+    for r in relations.iter().filter(|r| r.owning && (r.kind == "ManyToMany" || r.kind == "OneToMany")) {
+        let (Some(from), Some(to)) =
+            (entities.iter().find(|e| e.name == r.from), entities.iter().find(|e| e.name == r.to))
+        else {
+            continue;
+        };
+        let field = index.get(&r.from).and_then(|t| mapped_fields(t).into_iter().find(|(f, _)| f.name == r.field));
+        let join = field.as_ref().and_then(|(f, _)| f.ann("JoinTable")).cloned();
+        if (r.kind == "OneToMany" && join.is_none()) || !is_persistent(from) {
+            continue;
+        }
+        let arg = |key: &str| join.as_ref().and_then(|j| j.arg(key)).unwrap_or_default();
+        let name =
+            Some(arg("name")).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("{}_{}", from.table, to.table));
+        if tables.iter().any(|t| t.name.eq_ignore_ascii_case(&name)) {
+            continue;
+        }
+        let column = |key: &str, target: &Entity, fallback: &str| TableColumn {
+            name: quoted_strings(&arg(key)).into_iter().next().unwrap_or_else(|| format!("{fallback}_id")),
+            ty: target
+                .inherited
+                .iter()
+                .chain(&target.fields)
+                .find(|f| f.is_id)
+                .map(|f| simple_type(&f.ty))
+                .unwrap_or_else(|| "BIGINT".into()),
+            pk: true,
+            fk: target.table.clone(),
+            nullable: false,
+            unique: false,
+        };
+        tables.push(Table {
+            id: format!("table:{name}"),
+            columns: vec![
+                column("joinColumns", from, &from.table),
+                column("inverseJoinColumns", to, &implicit_name(&framework, &r.field)),
+            ],
+            name,
+            entity: String::new(),
+            source: "JPA".into(),
+        });
+    }
     for mut sql_table in parse_sql_schema(&sql_schema) {
         if let Some(existing) = tables.iter_mut().find(|t| t.name.eq_ignore_ascii_case(&sql_table.name)) {
-            existing.source = "JPA + SQL".into();
+            if existing.source == "JPA" {
+                existing.source = "JPA + SQL".into();
+            }
             for sc in sql_table.columns.drain(..) {
                 if let Some(col) = existing.columns.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&sc.name)) {
                     if !sc.fk.is_empty() {
@@ -2856,6 +3786,7 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
     }
 
     // ---------- beans
+    let operations = openapi_operations(&files);
     let mut beans: Vec<Bean> = Vec::new();
     let mut bean_field_types: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for t in &all_types {
@@ -2865,22 +3796,46 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
         if t.anns.iter().any(|a| is_entity_ann(&a.name)) {
             continue;
         }
-        let extends_repo = t.header.contains("JpaRepository")
-            || t.header.contains("CrudRepository")
-            || t.header.contains("PagingAndSortingRepository")
-            || t.header.contains("MongoRepository")
-            || t.header.contains("JpaSpecificationExecutor");
+        let ancestors = index.ancestors(t);
+        let repo_base = std::iter::once(t)
+            .chain(ancestors.iter().copied())
+            .flat_map(|x| x.supers.iter())
+            .find(|(n, args)| is_repository_base(n) && !args.is_empty() && index.get(n).is_none());
+        let extends_repo = repo_base.is_some() && !t.has_ann("NoRepositoryBean");
+        let in_ancestor = |name: &str| ancestors.iter().any(|a| a.has_ann(name));
+        // An interface that only declares routes is documentation of the class behind it.
+        if t.kind == "interface"
+            && (t.has_ann("Path") || t.has_ann("RequestMapping"))
+            && all_types.iter().any(|c| c.kind == "class" && index.ancestors(c).iter().any(|a| a.name == t.name))
+        {
+            continue;
+        }
+        // API-first: the routes live in an OpenAPI file and the class implements the interface generated from it.
+        let generated_api = t.kind == "class"
+            && t.supers.iter().any(|(n, _)| index.get(n).is_none())
+            && operations.iter().any(|(module, id, _, _)| {
+                module == module_of(&t.file)
+                    && t.methods.iter().any(|m| m.name == *id && m.anns.iter().any(|a| a.name == "Override"))
+            });
+        let http_client = ["FeignClient", "RegisterRestClient", "HttpExchange"].iter().any(|a| t.has_ann(a));
         let has_listener_method = t.methods.iter().any(|m| {
             m.anns.iter().any(|a| {
-                matches!(a.name.as_str(), "KafkaListener" | "RabbitListener" | "JmsListener" | "StreamListener")
+                matches!(
+                    a.name.as_str(),
+                    "KafkaListener" | "RabbitListener" | "JmsListener" | "StreamListener" | "Incoming"
+                )
             })
         });
         let class_ann_names: Vec<&str> = t.anns.iter().map(|a| a.name.as_str()).collect();
-        let (stereotype, layer) = if class_ann_names.contains(&"RestController")
-            || class_ann_names.contains(&"Controller")
-        {
+        let (stereotype, layer) = if http_client {
+            ("HTTP Client", "client")
+        } else if class_ann_names.contains(&"RestController") || class_ann_names.contains(&"Controller") {
             ("Controller", "web")
-        } else if class_ann_names.contains(&"Path") {
+        } else if class_ann_names.contains(&"Path")
+            || class_ann_names.contains(&"GraphQLApi")
+            || (t.kind == "class" && in_ancestor("Path"))
+            || (generated_api && t.anns.is_empty())
+        {
             ("JAX-RS Resource", "web")
         } else if class_ann_names.contains(&"Service") {
             ("Service", "service")
@@ -2902,7 +3857,37 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
             || class_ann_names.contains(&"SpringBootApplication")
         {
             ("Configuration", "config")
-        } else if class_ann_names.contains(&"Component") || class_ann_names.contains(&"Named") {
+        } else if class_ann_names.iter().any(|a| {
+            matches!(
+                *a,
+                "ApplicationScoped"
+                    | "RequestScoped"
+                    | "SessionScoped"
+                    | "ViewScoped"
+                    | "ConversationScoped"
+                    | "Dependent"
+            )
+        }) {
+            // CDI scopes say nothing about the layer: the name does.
+            if ["Repository", "Dao", "DAO"].iter().any(|s| t.name.ends_with(s)) {
+                ("Repository", "data")
+            } else if t.name.ends_with("Service") || t.name.ends_with("ServiceImpl") {
+                ("Service", "service")
+            } else {
+                ("Component", "component")
+            }
+        } else if [
+            "Component",
+            "Named",
+            "ControllerAdvice",
+            "RestControllerAdvice",
+            "Mapper",
+            "Provider",
+            "ServerEndpoint",
+        ]
+        .iter()
+        .any(|a| class_ann_names.contains(a))
+        {
             if class_ann_names.contains(&"KafkaListener")
                 || class_ann_names.contains(&"RabbitListener")
                 || has_listener_method
@@ -2920,37 +3905,34 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
         };
         let mut deps: Vec<String> = Vec::new();
         let mut ftypes: Vec<(String, String)> = Vec::new();
-        for f in &t.fields {
-            let base = simple_type(&f.ty);
-            ftypes.push((f.name.clone(), base.clone()));
+        // fields of the class and of the base classes it extends, then constructor parameters
+        let (bases, _) = index.superclasses(t);
+        let fields = std::iter::once(t).chain(bases).flat_map(|x| x.fields.iter()).map(|f| (&f.name, &f.ty));
+        let params = t.methods.iter().filter(|m| m.name == t.name).flat_map(|m| m.params.iter().map(|(ty, n)| (n, ty)));
+        for (name, ty) in fields.chain(params) {
+            let base = injected_type(ty);
+            if !ftypes.iter().any(|(n, _)| n == name) {
+                ftypes.push((name.clone(), base.clone()));
+            }
             if !deps.contains(&base) {
                 deps.push(base);
             }
         }
-        // constructor params as potential injected types
-        for m in &t.methods {
-            if m.name == t.name {
-                for (pty, pname) in &m.params {
-                    let base = simple_type(pty);
-                    if !ftypes.iter().any(|(n, _)| n == pname) {
-                        ftypes.push((pname.clone(), base.clone()));
-                    }
-                    if !deps.contains(&base) {
-                        deps.push(base);
-                    }
-                }
-            }
-        }
         // repository generic entity
         let mut repo_entity = String::new();
-        if extends_repo
-            && let Some(lt) = t.header.find('<')
-            && let Some(gt) = find_matching(t.header.as_bytes(), lt, b'<', b'>')
-        {
-            repo_entity =
-                simple_type(split_top(&t.header[lt + 1..gt], ',').into_iter().next().unwrap_or_default().trim());
+        if extends_repo && let Some((_, args)) = repo_base {
+            repo_entity = args[0].clone();
         }
         // Jakarta repositories using EntityManager: find `<Entity>.class` or `from Entity`
+        if repo_entity.is_empty() && layer == "data" {
+            // JdbcPetTypeRepository → PetType: the longest entity the class is named after
+            repo_entity = entities
+                .iter()
+                .filter(|e| is_persistent(e) && t.name.contains(&e.name))
+                .max_by_key(|e| e.name.len())
+                .map(|e| e.name.clone())
+                .unwrap_or_default();
+        }
         if repo_entity.is_empty() && layer == "data" {
             'methods: for m in &t.methods {
                 for e in &entities {
@@ -2983,7 +3965,8 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
             "Repository" => "Persistence access",
             "Messaging Consumer" => "Asynchronous message handler",
             "Configuration" => "Application configuration",
-            _ => "Spring component",
+            "HTTP Client" => "Calls another HTTP service",
+            _ => "Application component",
         };
         bean_field_types.insert(t.name.clone(), ftypes.clone());
         beans.push(Bean {
@@ -3001,81 +3984,137 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
             description: description.to_string(),
         });
     }
+    unique_ids(beans.iter_mut().map(|b| (&mut b.id, b.package.as_str())));
     let bean_names: HashSet<String> = beans.iter().map(|b| b.name.clone()).collect();
-    // keep only dependencies that resolve to beans (DI graph)
+    // Injected types that resolve to beans: the bean itself, else the beans implementing the interface.
+    let mut implementers: HashMap<&str, Vec<&str>> = HashMap::new();
+    for t in all_types.iter().filter(|t| bean_names.contains(&t.name)) {
+        for a in index.ancestors(t) {
+            let known = implementers.entry(a.name.as_str()).or_default();
+            if t.has_ann("Primary") { known.insert(0, &t.name) } else { known.push(&t.name) }
+        }
+    }
+    let resolve_bean = |ty: &str| -> Vec<String> {
+        if bean_names.contains(ty) {
+            return vec![ty.to_string()];
+        }
+        implementers.get(ty).map(|v| v.iter().map(|n| n.to_string()).collect()).unwrap_or_default()
+    };
     for b in &mut beans {
-        b.dependencies.retain(|d| bean_names.contains(d) && d != &b.name);
+        let mut resolved: Vec<String> = Vec::new();
+        for d in b.dependencies.iter().flat_map(|d| resolve_bean(d)) {
+            if d != b.name && !resolved.contains(&d) {
+                resolved.push(d);
+            }
+        }
+        b.dependencies = resolved;
     }
-
-    // internal maps: bean -> field name -> type, bean -> method -> body/line
-    let mut type_by_name: HashMap<String, &PType> = HashMap::new();
-    for t in &all_types {
-        type_by_name.insert(t.name.clone(), t);
-    }
-    let field_types: HashMap<String, HashMap<String, String>> =
-        bean_field_types.iter().map(|(k, v)| (k.clone(), v.iter().cloned().collect())).collect();
+    let field_types: HashMap<String, HashMap<String, String>> = bean_field_types
+        .iter()
+        .map(|(bean, fields)| {
+            let typed = fields.iter().map(|(n, ty)| {
+                // a flow follows one implementation: the primary or first one
+                let bean = resolve_bean(ty).into_iter().find(|b| b != bean);
+                (n.clone(), bean.unwrap_or_else(|| ty.clone()))
+            });
+            (bean.clone(), typed.collect())
+        })
+        .collect();
 
     // ---------- endpoints
     let mut endpoints: Vec<Endpoint> = Vec::new();
-    for t in &all_types {
-        if !bean_names.contains(&t.name) {
-            continue;
-        }
-        let spring_rest = t.anns.iter().any(|a| a.name == "RestController" || a.name == "Controller");
-        let class_mapping = t.ann("RequestMapping").or_else(|| t.ann("Path"));
-        let prefix = class_mapping
-            .and_then(|a| a.values("value").into_iter().next().or_else(|| a.values("path").into_iter().next()))
-            .unwrap_or_default();
-        let class_secured = t
-            .anns
-            .iter()
-            .any(|a| matches!(a.name.as_str(), "PreAuthorize" | "Secured" | "RolesAllowed" | "PermitAll" | "DenyAll"));
-        for m in &t.methods {
-            let _ = spring_rest;
-            let mut found: Option<(String, String)> = None;
-            for a in &m.anns {
-                if let Some(http) = endpoint_ann(&a.name) {
-                    let http = if http == "REQUEST" {
-                        a.arg("method")
-                            .map(|v| v.rsplit('.').next().unwrap_or("GET").to_uppercase())
-                            .unwrap_or_else(|| "GET".into())
-                    } else {
-                        http.to_string()
-                    };
-                    let mut path = a
-                        .values("value")
-                        .into_iter()
-                        .next()
-                        .or_else(|| a.values("path").into_iter().next())
-                        .unwrap_or_default();
-                    if path.is_empty()
-                        && let Some(p) =
-                            m.anns.iter().find(|x| x.name == "Path").and_then(|x| x.values("value").into_iter().next())
-                    {
-                        path = p;
-                    }
-                    found = Some((http, path));
-                    break;
-                }
+    let http_clients: HashSet<&str> = beans.iter().filter(|b| b.layer == "client").map(|b| b.name.as_str()).collect();
+    let web_beans: HashSet<&str> = beans.iter().filter(|b| b.layer == "web").map(|b| b.name.as_str()).collect();
+    let endpoint = |t: &PType, m: &PMethod, http: &str, path: &str, params: Vec<String>, secured: bool| Endpoint {
+        id: format!("endpoint:{http}:{path}:{}#{}", t.name, m.name),
+        method: http.to_string(),
+        path: path.to_string(),
+        controller: t.name.clone(),
+        handler: m.name.clone(),
+        file: t.file.clone(),
+        line: m.line,
+        params,
+        returns: simple_type(&m.returns),
+        secured,
+        description: format!("{} — handles {http} {path}", m.name),
+    };
+    let locks =
+        |a: &Ann| matches!(a.name.as_str(), "PreAuthorize" | "Secured" | "RolesAllowed" | "DenyAll" | "Authenticated");
+    for t in all_types.iter().filter(|t| bean_names.contains(&t.name) && !http_clients.contains(t.name.as_str())) {
+        let ancestors = index.ancestors(t);
+        let class_mapping = std::iter::once(t)
+            .chain(ancestors.iter().copied())
+            .find_map(|x| x.ann("RequestMapping").or_else(|| x.ann("Path")));
+        let paths_of = |a: &Ann| -> Vec<String> {
+            let mut v = a.values("value");
+            if v.is_empty() {
+                v = a.values("path");
             }
-            let Some((http, sub)) = found else { continue };
-            let full = join_path(&prefix, &sub);
-            let secured = class_secured
-                || m.anns.iter().any(|a| matches!(a.name.as_str(), "PreAuthorize" | "Secured" | "RolesAllowed"));
-            let params: Vec<String> = m.params.iter().map(|(ty, n)| format!("{} {}", simple_type(ty), n)).collect();
-            endpoints.push(Endpoint {
-                id: format!("endpoint:{}:{}:{}#{}", http, full, t.name, m.name),
-                method: http.clone(),
-                path: full.clone(),
-                controller: t.name.clone(),
-                handler: m.name.clone(),
-                file: t.file.clone(),
-                line: m.line,
-                params,
-                returns: simple_type(&m.returns),
-                secured,
-                description: format!("{} — handles {} {}", m.name, http, full),
+            if v.is_empty() { vec![String::new()] } else { v }
+        };
+        let prefixes = class_mapping.map(paths_of).unwrap_or_else(|| vec![String::new()]);
+        let class_secured = t.anns.iter().any(locks);
+        for m in &t.methods {
+            // An overriding method may leave its mapping on the interface it implements.
+            let declared = ancestors.iter().flat_map(|a| a.methods.iter()).find(|d| {
+                d.name == m.name
+                    && d.params.len() == m.params.len()
+                    && d.anns.iter().any(|a| endpoint_ann(&a.name).is_some())
             });
+            let maps = |anns: &[Ann]| anns.iter().any(|a| endpoint_ann(&a.name).is_some());
+            let anns: &[Ann] = if maps(&m.anns) { &m.anns } else { declared.map(|d| d.anns.as_slice()).unwrap_or(&[]) };
+            let Some(mapping) = anns.iter().find(|a| endpoint_ann(&a.name).is_some()) else {
+                let web = web_beans.contains(t.name.as_str()) && m.anns.iter().any(|a| a.name == "Override");
+                let operation =
+                    operations.iter().find(|(module, id, _, _)| *id == m.name && module == module_of(&t.file));
+                if let Some((_, _, http, path)) = operation.filter(|_| web) {
+                    let secured = m.anns.iter().any(locks) || class_secured;
+                    let params = m.params.iter().map(|(ty, n)| format!("{} {}", simple_type(ty), n)).collect();
+                    endpoints.push(endpoint(t, m, http, &join_path(&prefixes[0], path), params, secured));
+                }
+                continue;
+            };
+            let verbs: Vec<String> = match endpoint_ann(&mapping.name) {
+                Some("REQUEST") => {
+                    let arg = mapping.arg("method").unwrap_or_default();
+                    let verbs: Vec<String> = arg
+                        .trim_matches(['{', '}'])
+                        .split(',')
+                        .map(|v| v.trim().rsplit('.').next().unwrap_or("").to_uppercase())
+                        .filter(|v| !v.is_empty())
+                        .collect();
+                    if verbs.is_empty() { vec!["GET".into()] } else { verbs }
+                }
+                Some(http) => vec![http.to_string()],
+                None => continue,
+            };
+            let mut subs = paths_of(mapping);
+            if subs == [""]
+                && let Some(p) = anns.iter().find(|x| x.name == "Path")
+            {
+                subs = paths_of(p);
+            }
+            let open = m.anns.iter().any(|a| a.name == "PermitAll");
+            let secured = m.anns.iter().any(locks) || (class_secured && !open);
+            let params: Vec<String> = m.params.iter().map(|(ty, n)| format!("{} {}", simple_type(ty), n)).collect();
+            for (prefix, sub, http) in prefixes
+                .iter()
+                .flat_map(|p| subs.iter().map(move |s| (p, s)))
+                .flat_map(|(p, s)| verbs.iter().map(move |v| (p, s, v)))
+            {
+                let full = resolve_placeholders(&join_path(prefix, sub), &configs);
+                endpoints.push(endpoint(t, m, http, &full, params.clone(), secured));
+            }
+        }
+    }
+
+    let mut endpoint_ids: HashMap<String, usize> = HashMap::new();
+    for e in &mut endpoints {
+        // overloads and same-named controllers of other modules
+        let n = endpoint_ids.entry(e.id.clone()).or_insert(0);
+        *n += 1;
+        if *n > 1 {
+            e.id = format!("{}~{n}", e.id);
         }
     }
 
@@ -3112,6 +4151,32 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
         // class-level @KafkaListener / @RabbitListener (rare)
         for m in &t.methods {
             for a in &m.anns {
+                if a.name == "Incoming" || a.name == "Outgoing" {
+                    let incoming = a.name == "Incoming";
+                    let Some(name) = a.arg("value").filter(|n| !n.is_empty()) else { continue };
+                    let Some((kind, channel)) = reactive_channel(&name, incoming, &configs) else { continue };
+                    messages.push(Message {
+                        id: format!(
+                            "msg:{}:{kind}:{channel}:{}.{}",
+                            if incoming { "consume" } else { "produce" },
+                            t.name,
+                            m.name
+                        ),
+                        kind: kind.into(),
+                        detail: if channel == name {
+                            "Reactive channel".into()
+                        } else {
+                            format!("Reactive channel {name}")
+                        },
+                        channel,
+                        direction: if incoming { "consume" } else { "produce" }.into(),
+                        handler: m.name.clone(),
+                        bean: bean_name.clone(),
+                        file: t.file.clone(),
+                        line: m.line,
+                    });
+                    continue;
+                }
                 let (kind, key) = match a.name.as_str() {
                     "KafkaListener" => ("Kafka", "topics"),
                     "RabbitListener" => ("RabbitMQ", "queues"),
@@ -3128,6 +4193,7 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
                     chans.push(v);
                 }
                 for ch in chans {
+                    let ch = resolve_placeholders(&ch, &configs);
                     if ch.is_empty() {
                         continue;
                     }
@@ -3150,7 +4216,7 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
         for f in &t.fields {
             if let Some(r) = f.ann("Resource")
                 && let Some(v) = r.arg("lookup")
-                && (v.contains("queue") || v.contains("topic"))
+                && is_destination(&v)
             {
                 jms_queue = v;
             }
@@ -3166,7 +4232,9 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
             if m.body.is_empty() {
                 continue;
             }
-            let detects = detect_message_sends(m.body.as_str(), &field_type, &jms_queue);
+            let value = |expr: &str| index.string_value(expr, t, 0).map(|v| resolve_placeholders(&v, &configs));
+            let mut detects = detect_message_sends(m.body.as_str(), &field_type, &jms_queue, &value);
+            detects.extend(emitter_sends(t, m, &configs));
             for s in detects {
                 let detail = match s.kind {
                     "Kafka" => "publish event".to_string(),
@@ -3200,63 +4268,32 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
     // ---------- flows
     let mut flows: Vec<Flow> = Vec::new();
     let bean_by_name: HashMap<String, &Bean> = beans.iter().map(|b| (b.name.clone(), b)).collect();
-    let method_line = |bean: &str, method: &str| -> (u32, String) {
-        if let Some(t) = type_by_name.get(bean)
-            && let Some(m) = t.methods.iter().find(|m| m.name == method)
-        {
-            return (m.line, bean.to_string());
-        }
-        (bean_by_name.get(bean).map(|b| b.line).unwrap_or(0), bean.to_string())
+    let tracer = || FlowTracer {
+        index: &index,
+        beans: &bean_by_name,
+        field_types: &field_types,
+        entities: &entities,
+        configs: &configs,
+        visited: HashSet::new(),
+        steps: Vec::new(),
+        counter: 0,
     };
 
     // endpoint flows
     for ep in &endpoints {
-        let mut steps = Vec::new();
-        let mut counter = 0usize;
-        flow_push_step(
-            &mut steps,
-            &mut counter,
-            "client",
-            &format!("{} {}", ep.method, ep.path),
-            "HTTP request from client",
-            &ep.file,
-            ep.line,
-        );
-        let (line, _) = method_line(&ep.controller, &ep.handler);
-        flow_push_step(
-            &mut steps,
-            &mut counter,
+        let mut f = tracer();
+        f.step("client", &format!("{} {}", ep.method, ep.path), "HTTP request from client", &ep.file, ep.line);
+        f.step(
             "controller",
             &format!("{}.{}()", ep.controller, ep.handler),
             &format!("{} endpoint{}", ep.method, if ep.secured { " · secured" } else { "" }),
             &ep.file,
-            line,
+            ep.line,
         );
-        let mut visited = HashSet::new();
-        visited.insert((ep.controller.clone(), ep.handler.clone()));
-        expand_calls(
-            &ep.controller,
-            &ep.handler,
-            0,
-            &mut visited,
-            &bean_by_name,
-            &type_by_name,
-            &field_types,
-            &entities,
-            &mut steps,
-            &mut counter,
-        );
-        if steps.len() == 2 {
+        f.trace(&ep.controller, &ep.handler, 0);
+        if f.steps.len() == 2 {
             // no downstream bean calls found; still note the handler
-            flow_push_step(
-                &mut steps,
-                &mut counter,
-                "component",
-                &format!("{} completes", ep.handler),
-                &ep.description,
-                &ep.file,
-                line,
-            );
+            f.step("component", &format!("{} completes", ep.handler), &ep.description, &ep.file, ep.line);
         }
         flows.push(Flow {
             id: format!("flow:{}", ep.id),
@@ -3264,64 +4301,56 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
             trigger: format!("Endpoint · {}.{}", ep.controller, ep.handler),
             trigger_kind: "endpoint".into(),
             description: ep.description.clone(),
-            steps,
+            steps: f.steps,
         });
     }
     // message listener flows
     let mut seen_listener_flow: HashSet<String> = HashSet::new();
     for msg in messages.iter().filter(|m| m.direction == "consume") {
-        let key = format!("{}:{}:{}", msg.bean, msg.handler, msg.channel);
-        if !seen_listener_flow.insert(key) {
+        let Some(t) = index.get(&msg.bean) else { continue };
+        if !seen_listener_flow.insert(format!("{}:{}:{}", msg.bean, msg.handler, msg.channel)) {
             continue;
         }
-        if !bean_by_name.contains_key(&msg.bean) && !type_by_name.contains_key(&msg.bean) {
-            continue;
-        }
-        let mut steps = Vec::new();
-        let mut counter = 0usize;
-        flow_push_step(
-            &mut steps,
-            &mut counter,
-            "client",
-            &format!("{} message · {}", msg.kind, msg.channel),
-            "Broker delivers message",
+        let mut f = tracer();
+        f.step("client", &format!("{} message · {}", msg.kind, msg.channel), "Broker delivers message", &msg.file, 0);
+        let line = t.methods.iter().find(|m| m.name == msg.handler).map(|m| m.line).unwrap_or(t.line);
+        f.step(
+            "messaging",
+            &format!("{}.{}()", msg.bean, msg.handler),
+            &format!("{} listener", msg.kind),
             &msg.file,
-            0,
+            line,
         );
-        if let Some(t) = type_by_name.get(&msg.bean) {
-            let mline = t.methods.iter().find(|m| m.name == msg.handler).map(|m| m.line).unwrap_or(t.line);
-            flow_push_step(
-                &mut steps,
-                &mut counter,
-                "messaging",
-                &format!("{}.{}()", msg.bean, msg.handler),
-                &format!("{} listener", msg.kind),
-                &msg.file,
-                mline,
-            );
-            let mut visited = HashSet::new();
-            visited.insert((msg.bean.clone(), msg.handler.clone()));
-            // class itself must be treated as a bean to scan its handler body
-            expand_calls(
-                &msg.bean,
-                &msg.handler,
-                0,
-                &mut visited,
-                &bean_by_name,
-                &type_by_name,
-                &field_types,
-                &entities,
-                &mut steps,
-                &mut counter,
-            );
-        }
+        f.trace(&msg.bean, &msg.handler, 0);
         flows.push(Flow {
             id: format!("flow:{}", msg.id),
             name: format!("Consume {} · {}", msg.kind, msg.channel),
             trigger: format!("{} listener · {}.{}", msg.kind, msg.bean, msg.handler),
             trigger_kind: "message".into(),
             description: format!("Asynchronous {} consumer {}", msg.kind, msg.channel),
-            steps,
+            steps: f.steps,
+        });
+    }
+    // scheduled jobs
+    for (t, m, a) in all_types
+        .iter()
+        .filter(|t| bean_names.contains(&t.name))
+        .flat_map(|t| t.methods.iter().map(move |m| (t, m)))
+        .filter_map(|(t, m)| m.anns.iter().find(|a| a.name == "Scheduled" || a.name == "Schedule").map(|a| (t, m, a)))
+    {
+        let when = resolve_placeholders(&a.args.replace('"', ""), &configs);
+        let when = if when.is_empty() { "on a timer".to_string() } else { when };
+        let mut f = tracer();
+        f.step("client", &format!("Timer · {when}"), "Scheduler starts the job", &t.file, m.line);
+        f.step("component", &format!("{}.{}()", t.name, m.name), "Scheduled job", &t.file, m.line);
+        f.trace(&t.name, &m.name, 0);
+        flows.push(Flow {
+            id: format!("flow:job:{}.{}", t.name, m.name),
+            name: format!("Job {}.{}", t.name, m.name),
+            trigger: format!("Schedule · {when}"),
+            trigger_kind: "schedule".into(),
+            description: format!("Scheduled job, {when}"),
+            steps: f.steps,
         });
     }
 
@@ -3339,8 +4368,11 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
             target_id: target_id.to_string(),
         });
     };
-    for e in &entities {
-        if !e.fields.iter().any(|f| f.is_id) {
+    for e in entities.iter().filter(|e| is_persistent(e)) {
+        // a base class outside the project may declare the id
+        let unknown_base =
+            index.get(&e.name).is_some_and(|t| index.superclasses(t).1.is_some_and(|base| base != "PanacheEntityBase"));
+        if !unknown_base && !e.inherited.iter().chain(&e.fields).any(|f| f.is_id) {
             add_issue(
                 "error",
                 "Entity has no @Id",
@@ -3360,11 +4392,11 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
                 &format!("entity:{}", r.from),
             );
         }
-        if r.kind == "OneToMany" && r.fetch == "EAGER" {
+        if (r.kind == "OneToMany" || r.kind == "ManyToMany") && r.fetch == "EAGER" {
             add_issue(
                 "warn",
                 "EAGER collection fetch (N+1 risk)",
-                &format!("{}#{} is a OneToMany fetched EAGER; prefer LAZY with fetch joins", r.from, r.field),
+                &format!("{}#{} is a {} fetched EAGER; prefer LAZY with fetch joins", r.from, r.field, r.kind),
                 "entity",
                 &format!("entity:{}", r.from),
             );
@@ -3390,16 +4422,19 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
             }
         }
     }
-    let mut ep_groups: Vec<((String, String), Vec<String>, String)> = Vec::new();
+    // Services in one repository may share routes; only one module's handlers can clash.
+    // (method, path, module) → handlers and the first endpoint's id
+    type Route = (String, String, String);
+    let mut ep_groups: Vec<(Route, Vec<String>, String)> = Vec::new();
     for ep in &endpoints {
-        let key = (ep.method.clone(), ep.path.clone());
+        let key = (ep.method.clone(), ep.path.clone(), module_of(&ep.file).to_string());
         if let Some(g) = ep_groups.iter_mut().find(|(k, _, _)| *k == key) {
             g.1.push(format!("{}.{}", ep.controller, ep.handler));
         } else {
             ep_groups.push((key, vec![format!("{}.{}", ep.controller, ep.handler)], ep.id.clone()));
         }
     }
-    for ((method, path), handlers, target) in &ep_groups {
+    for ((method, path, _), handlers, target) in &ep_groups {
         if handlers.len() > 1 {
             add_issue(
                 "error",
@@ -3411,16 +4446,92 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
         }
     }
 
-    // ---------- description / tags / stats
-    let mut description = String::new();
-    for line in readme.lines() {
-        let l = line.trim();
-        if l.is_empty() || l.starts_with('#') || l.starts_with('-') || l.starts_with("```") {
-            continue;
+    let enums: HashSet<&str> = all_types.iter().filter(|t| t.kind == "enum").map(|t| t.name.as_str()).collect();
+    for e in &entities {
+        for f in e.fields.iter().filter(|f| enums.contains(f.ty.as_str())) {
+            if !f
+                .annotations
+                .iter()
+                .any(|a| matches!(a.as_str(), "@Enumerated" | "@Convert" | "@Type" | "@JdbcTypeCode"))
+            {
+                add_issue(
+                    "warn",
+                    "Enum stored by position",
+                    &format!(
+                        "{}#{} has no @Enumerated(EnumType.STRING): reordering {} changes the meaning of saved rows",
+                        e.name, f.name, f.ty
+                    ),
+                    "entity",
+                    &e.id,
+                );
+            }
         }
-        description = l.to_string();
-        break;
     }
+    for cycle in bean_cycles(&beans) {
+        add_issue(
+            "warn",
+            "Circular dependency",
+            &format!("{} inject each other; Spring Boot refuses to start on constructor cycles", cycle.join(" → ")),
+            "bean",
+            &format!("bean:{}", cycle[0]),
+        );
+    }
+    for c in &configs {
+        let key = c.key.to_ascii_lowercase();
+        let leaf = key.rsplit('.').next().unwrap_or(&key).replace(['-', '_'], "");
+        // Spring profile files and Quarkus `%profile.` keys that never reach production
+        let local = ["dev", "local", "test"].iter().any(|p| c.file.contains(&format!("-{p}.")))
+            || (key.starts_with('%') && !key.starts_with("%prod"));
+        if ["password", "secret", "apikey", "privatekey", "accesstoken", "clientsecret"]
+            .iter()
+            .any(|s| leaf.ends_with(s))
+            && !local
+            && !["${", "{cipher}", "ENC(", "{vault"].iter().any(|p| c.value.starts_with(p))
+            && !c.value.is_empty()
+        {
+            add_issue(
+                "warn",
+                "Secret in a config file",
+                &format!(
+                    "{} holds {} in plain text; read it from the environment, for example ${{DB_PASSWORD}}",
+                    c.file, c.key
+                ),
+                "config",
+                &c.id,
+            );
+        }
+        let schema =
+            key.ends_with("ddl-auto") || key.ends_with("hbm2ddl.auto") || key.ends_with("schema-management.strategy");
+        if schema && !local && matches!(c.value.as_str(), "create" | "create-drop" | "update" | "drop-and-create") {
+            add_issue(
+                "warn",
+                "Database schema changed at startup",
+                &format!(
+                    "{} = {} lets Hibernate alter or drop tables; use validate with Flyway or Liquibase",
+                    c.key, c.value
+                ),
+                "config",
+                &c.id,
+            );
+        }
+    }
+    for m in messages.iter().filter(|m| m.direction == "consume" && !m.channel.contains(['{', '$'])) {
+        if !messages.iter().any(|p| p.direction == "produce" && p.kind == m.kind && p.channel == m.channel) {
+            add_issue(
+                "info",
+                "Nothing here publishes to this channel",
+                &format!(
+                    "{}.{} consumes {} {}, sent by another system or by code not recognized",
+                    m.bean, m.handler, m.kind, m.channel
+                ),
+                "message",
+                &m.id,
+            );
+        }
+    }
+
+    // ---------- description / tags / stats
+    let mut description = readme_summary(readme);
     if description.is_empty() {
         description = format!(
             "{framework_label} application · {database} · {}",
@@ -3478,15 +4589,17 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
         description,
         framework: framework_label,
         build_tool: build.build_tool,
-        java_version: if build.java_version.is_empty() { "21".into() } else { build.java_version },
+        java_version: build.java_version,
         packaging,
         group_id: build.group_id,
         artifact_id: build.artifact_id,
         database,
         db_url,
         server_port,
+        base_path,
         main_class,
         run_command,
+        run_custom: false,
         tags,
         stats,
         entities,
@@ -3501,6 +4614,57 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
         issues,
         files: source_files,
     }
+}
+
+/// Modules may hold classes of one name: every id after the first carries its package.
+fn unique_ids<'a>(ids: impl Iterator<Item = (&'a mut String, &'a str)>) {
+    let mut seen: HashSet<String> = HashSet::new();
+    for (id, package) in ids {
+        let base = id.clone();
+        let mut n = 1;
+        while !seen.insert(id.clone()) {
+            *id = if n == 1 { format!("{base}@{package}") } else { format!("{base}@{package}~{n}") };
+            n += 1;
+        }
+    }
+}
+
+/// Groups of beans that inject each other, each once, starting at its first bean.
+fn bean_cycles(beans: &[Bean]) -> Vec<Vec<String>> {
+    fn walk<'a>(
+        at: &'a Bean,
+        start: &str,
+        beans: &'a [Bean],
+        path: &mut Vec<&'a str>,
+        seen: &mut HashSet<&'a str>,
+    ) -> bool {
+        path.push(&at.name);
+        for dep in &at.dependencies {
+            if dep == start {
+                return true;
+            }
+            if let Some(next) = beans.iter().find(|b| b.name == *dep)
+                && seen.insert(&next.name)
+                && walk(next, start, beans, path, seen)
+            {
+                return true;
+            }
+        }
+        path.pop();
+        false
+    }
+    let mut reported: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for b in beans {
+        let mut path = Vec::new();
+        if !reported.contains(&b.name) && walk(b, &b.name, beans, &mut path, &mut HashSet::new()) {
+            let mut cycle: Vec<String> = path.iter().map(|n| n.to_string()).collect();
+            reported.extend(cycle.iter().cloned());
+            cycle.push(b.name.clone());
+            out.push(cycle);
+        }
+    }
+    out
 }
 
 fn major_minor(v: &str) -> String {
@@ -3524,11 +4688,11 @@ const SKIP_DIRS: &[&str] = &[
     "venv",
     "__pycache__",
 ];
-const MAX_FILES: usize = 1200;
+pub(crate) const MAX_FILES: usize = 6000;
 const MAX_FILE_BYTES: u64 = 400_000;
 
 fn walk_dir(dir: &std::path::Path, prefix: &str, out: &mut Vec<RawFile>, depth: usize) {
-    if depth > 12 || out.len() >= MAX_FILES {
+    if depth > 24 || out.len() >= MAX_FILES {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -3543,7 +4707,9 @@ fn walk_dir(dir: &std::path::Path, prefix: &str, out: &mut Vec<RawFile>, depth: 
         let ft = entry.file_type().ok();
         let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
         if ft.map(|t| t.is_dir()).unwrap_or(false) {
-            if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
+            // build output, unless the name is a Java package
+            let in_sources = rel.contains("src/");
+            if name.starts_with('.') || (!in_sources && SKIP_DIRS.contains(&name.as_str())) {
                 continue;
             }
             walk_dir(&path, &rel, out, depth + 1);
@@ -3557,7 +4723,8 @@ fn walk_dir(dir: &std::path::Path, prefix: &str, out: &mut Vec<RawFile>, depth: 
             || name == "build.gradle"
             || name == "build.gradle.kts"
             || name == "settings.gradle"
-            || name == "settings.gradle.kts";
+            || name == "settings.gradle.kts"
+            || (depth == 0 && (name == "mvnw" || name == "gradlew"));
         if !wanted {
             continue;
         }
@@ -4666,5 +5833,293 @@ public class LineService {
         let dialect = p2.configs.iter().find(|c| c.key == "hibernate.dialect").expect("xml config");
         assert_eq!(dialect.line, line_of(xml_src, "<property name=\"hibernate.dialect\""), "{dialect:?}");
         assert!(p2.configs.iter().all(|c| c.key != "ignored"), "commented property must be ignored: {:?}", p2.configs);
+    }
+
+    fn project(files: &[(&str, &str)]) -> Project {
+        let files = files.iter().map(|(p, c)| file(p, c)).collect();
+        analyze_project("t".into(), "t".into(), "/t".into(), "disk".into(), files)
+    }
+
+    fn labels(p: &Project, flow: &str) -> Vec<String> {
+        let f = p.flows.iter().find(|f| f.name == flow).unwrap_or_else(|| panic!("no flow {flow}"));
+        f.steps.iter().map(|s| s.label.clone()).collect()
+    }
+
+    const BOOT_POM: &str = "<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.4.1</version></parent><artifactId>app</artifactId><dependencies><dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency></dependencies></project>";
+
+    #[test]
+    fn mapped_superclasses_give_ids_and_columns_to_their_entities() {
+        let p = project(&[
+            ("pom.xml", BOOT_POM),
+            (
+                "src/main/java/a/Base.java",
+                "package a; @MappedSuperclass public class Base { @Id @GeneratedValue private Integer id; }",
+            ),
+            (
+                "src/main/java/a/Named.java",
+                "package a; @MappedSuperclass public class Named extends Base { private String fullName; }",
+            ),
+            (
+                "src/main/java/a/Owner.java",
+                "package a; @Entity @Table(name=\"owners\") public class Owner extends Named { private String city; @ManyToMany private Set<Tag> tags; }",
+            ),
+            ("src/main/java/a/Tag.java", "package a; @Entity public class Tag extends Base { }"),
+            ("src/main/java/a/Orphan.java", "package a; @Entity public class Orphan { private String x; }"),
+        ]);
+        let missing: Vec<&str> =
+            p.issues.iter().filter(|i| i.title == "Entity has no @Id").map(|i| i.target_id.as_str()).collect();
+        assert_eq!(missing, ["entity:Orphan"]);
+        let names = |t: &str| -> Vec<String> {
+            p.tables.iter().find(|x| x.name == t).unwrap().columns.iter().map(|c| c.name.clone()).collect()
+        };
+        assert_eq!(names("owners"), ["id", "full_name", "city"]);
+        assert_eq!(names("owners_tag"), ["owners_id", "tags_id"]);
+        assert!(!p.tables.iter().any(|t| t.name == "base" || t.name == "named"));
+    }
+
+    #[test]
+    fn embedded_inherited_and_getter_mappings_become_columns() {
+        let p = project(&[
+            (
+                "pom.xml",
+                "<project><artifactId>x</artifactId><dependencies><dependency><groupId>jakarta.platform</groupId><artifactId>jakarta.jakartaee-api</artifactId><version>11.0.0</version></dependency></dependencies></project>",
+            ),
+            (
+                "src/main/java/a/Money.java",
+                "package a; @Embeddable public class Money { private String currencyCode; private long amount; }",
+            ),
+            (
+                "src/main/java/a/Pay.java",
+                "package a; @Entity public class Pay { @Id Long id; @Embedded @AttributeOverride(name=\"amount\", column=@Column(name=\"paid\")) Money money; @Embeddable public static class Note { String text; } Note note; }",
+            ),
+            ("src/main/java/a/Card.java", "package a; @Entity public class Card extends Pay { String panHash; }"),
+            (
+                "src/main/java/a/Old.java",
+                "package a; @Entity public class Old { private Long key; @Id @Column(name=\"OLD_KEY\") public Long getKey() { return key; } }",
+            ),
+        ]);
+        // JPA outside Spring keeps Java names, and a subclass shares its root's table
+        let pay: Vec<&str> =
+            p.tables.iter().find(|t| t.name == "Pay").unwrap().columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(pay, ["id", "currencyCode", "paid", "text", "panHash"]);
+        let old = p.tables.iter().find(|t| t.name == "Old").unwrap();
+        assert!(old.columns[0].name == "OLD_KEY" && old.columns[0].pk);
+        assert!(!p.issues.iter().any(|i| i.title == "Entity has no @Id"), "{:?}", p.issues);
+    }
+
+    #[test]
+    fn interfaces_resolve_to_their_beans_and_flows_follow_helpers() {
+        let p = project(&[
+            ("pom.xml", BOOT_POM),
+            ("src/main/java/a/Order.java", "package a; @Entity public class Order { @Id Long id; }"),
+            (
+                "src/main/java/a/Orders.java",
+                "package a; public interface Orders extends Repository<Order, Long> { Order findById(Long id); }",
+            ),
+            ("src/main/java/a/OrderService.java", "package a; public interface OrderService { Order get(Long id); }"),
+            (
+                "src/main/java/a/OrderServiceImpl.java",
+                "package a; @Service public class OrderServiceImpl extends BaseService implements OrderService { public Order get(Long id) { return load(id); } }",
+            ),
+            (
+                "src/main/java/a/BaseService.java",
+                "package a; public abstract class BaseService { protected Orders orders; protected Order load(Long id) { return Optional.of(id).map(orders::findById).get(); } }",
+            ),
+            (
+                "src/main/java/a/OrderController.java",
+                "package a; @RestController public class OrderController { private final OrderService service; OrderController(OrderService service) { this.service = service; } @GetMapping(\"/orders/{id}\") Order one(@PathVariable Long id) { return service.get(id); } }",
+            ),
+        ]);
+        let bean = |n: &str| p.beans.iter().find(|b| b.name == n).unwrap();
+        assert_eq!(bean("Orders").entity, "Order");
+        assert_eq!(bean("OrderController").dependencies, ["OrderServiceImpl"]);
+        assert_eq!(bean("OrderServiceImpl").dependencies, ["Orders"]);
+        assert_eq!(
+            labels(&p, "GET /orders/{id}"),
+            ["GET /orders/{id}", "OrderController.one()", "OrderServiceImpl.get()", "Orders.findById()", "DB · order"]
+        );
+        assert_eq!(p.server_port, "8080");
+    }
+
+    #[test]
+    fn mappings_read_arrays_constants_and_interfaces() {
+        let p = project(&[
+            ("pom.xml", BOOT_POM),
+            (
+                "src/main/java/a/Routes.java",
+                "package a; public final class Routes { public static final String API = \"/api\"; static final String V1 = API + \"/v1\"; }",
+            ),
+            (
+                "src/main/java/a/ItemApi.java",
+                "package a; @RequestMapping(Routes.V1) public interface ItemApi { @GetMapping({\"/items\", \"/things\"}) String list(); }",
+            ),
+            (
+                "src/main/java/a/ItemController.java",
+                "package a; @RestController public class ItemController implements ItemApi { public String list() { return \"\"; } @RequestMapping(value=\"/any\", method={RequestMethod.GET, RequestMethod.POST}) @PermitAll public void any() {} }",
+            ),
+            (
+                "src/main/java/a/Remote.java",
+                "package a; @FeignClient(\"stock\") public interface Remote { @GetMapping(\"/stock\") String stock(); }",
+            ),
+            (
+                "src/test/java/a/FakeController.java",
+                "package a; @RestController class FakeController { @GetMapping(\"/fake\") String x() { return \"\"; } }",
+            ),
+        ]);
+        let routes: Vec<String> = p.endpoints.iter().map(|e| format!("{} {}", e.method, e.path)).collect();
+        assert_eq!(routes, ["GET /api/v1/items", "GET /api/v1/things", "GET /api/v1/any", "POST /api/v1/any"]);
+        assert!(p.endpoints.iter().all(|e| !e.secured), "@PermitAll is open");
+        assert_eq!(p.beans.iter().find(|b| b.name == "Remote").unwrap().layer, "client");
+        assert!(!p.beans.iter().any(|b| b.name == "FakeController"), "tests stay out of the model");
+        assert!(p.files.iter().any(|f| f.path.ends_with("FakeController.java")), "but can be read");
+    }
+
+    #[test]
+    fn openapi_first_controllers_get_their_routes() {
+        let p = project(&[
+            ("pom.xml", BOOT_POM),
+            (
+                "src/main/resources/openapi.yml",
+                "openapi: 3.0.1\npaths:\n  /owners/{id}:\n    get:\n      operationId: getOwner\n      description: |\n        Reads one: by id\n    delete:\n      operationId: deleteOwner\n",
+            ),
+            (
+                "src/main/java/a/OwnerController.java",
+                "package a; @RestController @RequestMapping(\"/api\") public class OwnerController implements OwnersApi { @Override public Owner getOwner(Integer id) { return null; } @Override public void deleteOwner(Integer id) { } }",
+            ),
+        ]);
+        let routes: Vec<String> = p.endpoints.iter().map(|e| format!("{} {}", e.method, e.path)).collect();
+        assert_eq!(routes, ["GET /api/owners/{id}", "DELETE /api/owners/{id}"]);
+    }
+
+    #[test]
+    fn topics_from_constants_properties_and_channels_connect() {
+        let p = project(&[
+            ("pom.xml", BOOT_POM),
+            (
+                "src/main/resources/application.properties",
+                "topics.orders=orders.v1\nmp.messaging.outgoing.audit.connector=smallrye-kafka\nmp.messaging.outgoing.audit.topic=audit.v1\n",
+            ),
+            (
+                "src/main/java/a/Pub.java",
+                "package a; @Service public class Pub { static final String PAID = \"paid.v1\"; @Value(\"${topics.orders}\") String topic; KafkaTemplate<String,String> kafkaTemplate; @Channel(\"audit\") Emitter<String> audit; void go(String t) { kafkaTemplate.send(topic, \"x\"); kafkaTemplate.send(PAID, \"x\"); kafkaTemplate.send(t, \"x\"); audit.send(\"x\"); } }",
+            ),
+            (
+                "src/main/java/a/Sub.java",
+                "package a; @Component public class Sub { @KafkaListener(topics = \"${topics.orders}\") void on(String m) {} }",
+            ),
+        ]);
+        let mut sent: Vec<&str> =
+            p.messages.iter().filter(|m| m.direction == "produce").map(|m| m.channel.as_str()).collect();
+        sent.sort();
+        assert_eq!(sent, ["audit.v1", "orders.v1", "paid.v1", "{t}"]);
+        assert!(p.messages.iter().any(|m| m.direction == "consume" && m.channel == "orders.v1"));
+        assert!(!p.issues.iter().any(|i| i.title.starts_with("Nothing here publishes")));
+    }
+
+    #[test]
+    fn modules_merge_and_quarkus_starts_as_quarkus() {
+        let p = project(&[
+            ("mvnw", "#!/bin/sh"),
+            (
+                "a-svc/pom.xml",
+                "<project><artifactId>a-svc</artifactId><dependencies><dependency><groupId>io.quarkus</groupId><artifactId>quarkus-rest</artifactId></dependency><dependency><groupId>org.mapstruct</groupId><artifactId>mapstruct</artifactId></dependency></dependencies></project>",
+            ),
+            (
+                "pom.xml",
+                "<project><artifactId>root</artifactId><packaging>pom</packaging><properties><ms>1.6.3</ms><maven.compiler.release>21</maven.compiler.release></properties><dependencyManagement><dependencies><dependency><groupId>org.mapstruct</groupId><artifactId>mapstruct</artifactId><version>${ms}</version></dependency></dependencies></dependencyManagement></project>",
+            ),
+            (
+                "a-svc/src/main/java/a/Main.java",
+                "package a; @QuarkusMain public class Main { public static void main(String[] a) {} }",
+            ),
+            (
+                "a-svc/src/main/java/a/Hi.java",
+                "package a; @Path(\"/\") public class Hi { @GET public String get() { return \"\"; } }",
+            ),
+            (
+                "b-svc/src/main/java/b/Hi.java",
+                "package b; @Path(\"/\") public class Hi { @GET public String get() { return \"\"; } }",
+            ),
+        ]);
+        assert_eq!((p.framework.as_str(), p.artifact_id.as_str(), p.java_version.as_str()), ("Quarkus", "root", "21"));
+        assert_eq!(p.run_command, "./mvnw -pl a-svc quarkus:dev");
+        let versions: Vec<String> = p.dependencies.iter().map(|d| format!("{}:{}", d.artifact, d.version)).collect();
+        assert_eq!(versions, ["quarkus-rest:", "mapstruct:1.6.3"]);
+        assert!(!p.issues.iter().any(|i| i.title == "Duplicate endpoint path"), "two services may both serve /");
+        let mut ids: Vec<&str> =
+            p.beans.iter().map(|b| b.id.as_str()).chain(p.endpoints.iter().map(|e| e.id.as_str())).collect();
+        ids.sort();
+        let all = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), all, "every id is unique");
+    }
+
+    #[test]
+    fn settings_leave_out_translations_and_index_lists() {
+        let p = project(&[
+            ("pom.xml", BOOT_POM),
+            ("src/main/resources/messages/messages_de.properties", "welcome=Hallo\n"),
+            (
+                "src/main/resources/application.yml",
+                "routes:\n  - id: a\n    uri: http://a\n  - id: b\nroles:\n- admin\ntext: |\n  not: a key\nserver:\n  port: ${PORT:9000}\n---\nserver:\n  port: 9001\n",
+            ),
+        ]);
+        let keys: Vec<&str> = p.configs.iter().map(|c| c.key.as_str()).collect();
+        assert_eq!(keys, ["routes[0].id", "routes[0].uri", "routes[1].id", "roles[0]", "server.port", "server.port"]);
+        assert_ne!(p.configs[4].id, p.configs[5].id);
+        assert_eq!(p.server_port, "9000");
+    }
+
+    #[test]
+    fn insights_find_secrets_cycles_schema_updates_and_ordinal_enums() {
+        let p = project(&[
+            ("pom.xml", BOOT_POM),
+            (
+                "src/main/resources/application.properties",
+                "spring.datasource.password=hunter22\napp.token.secret=${SECRET}\nspring.jpa.hibernate.ddl-auto=update\n",
+            ),
+            ("src/main/resources/application-dev.properties", "spring.datasource.password=dev\n"),
+            ("src/main/java/a/A.java", "package a; @Service public class A { private B b; }"),
+            ("src/main/java/a/B.java", "package a; @Service public class B { private C c; }"),
+            ("src/main/java/a/C.java", "package a; @Service public class C { private A a; }"),
+            ("src/main/java/a/State.java", "package a; public enum State { ON, OFF }"),
+            (
+                "src/main/java/a/Job.java",
+                "package a; @Entity public class Job { @Id Long id; State bad; @Enumerated(EnumType.STRING) State good; }",
+            ),
+            (
+                "src/main/java/a/Nightly.java",
+                "package a; @Component public class Nightly { @Scheduled(cron = \"0 0 3 * * *\") void run() {} }",
+            ),
+        ]);
+        let count = |title: &str| p.issues.iter().filter(|i| i.title == title).count();
+        assert_eq!(count("Secret in a config file"), 1);
+        assert_eq!(count("Database schema changed at startup"), 1);
+        assert_eq!(count("Circular dependency"), 1);
+        assert_eq!(count("Enum stored by position"), 1);
+        assert_eq!(labels(&p, "Job Nightly.run")[0], "Timer · cron = 0 0 3 * * *");
+        assert!(p.issues.iter().all(|i| !i.detail.contains("hunter22")), "an insight never repeats the secret");
+    }
+
+    #[test]
+    fn a_readme_paragraph_becomes_the_description() {
+        let md = "# App\n[![Build](https://x/b.svg)](https://x)\n\nSee the slides here:\n\n**Shop** is a [Spring Boot](https://spring.io)\napplication for orders.\n\nMore text.";
+        assert_eq!(readme_summary(md), "Shop is a Spring Boot application for orders.");
+        assert_eq!(readme_summary("# Only a title\n"), "");
+        assert!(readme_summary(&"Ünï words that go on. ".repeat(60)).chars().count() < 330);
+    }
+
+    #[test]
+    fn scan_reads_deep_packages_named_like_build_folders() {
+        let dir = std::env::temp_dir().join(format!("javis-deep-scan-{}", std::process::id()));
+        let deep = dir.join("services/shop/src/main/java/com/acme/shop/build/out/target/a/b/c/d");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(dir.join("target/classes")).unwrap();
+        std::fs::write(deep.join("Deep.java"), "class Deep {}").unwrap();
+        std::fs::write(dir.join("target/classes/Gen.java"), "class Gen {}").unwrap();
+        let found: Vec<String> = scan_directory(&dir.to_string_lossy()).files.into_iter().map(|f| f.path).collect();
+        _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].ends_with("/d/Deep.java"));
     }
 }

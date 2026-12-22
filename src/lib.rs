@@ -249,21 +249,6 @@ fn replace_word(src: &str, old: &str, new: &str) -> String {
     out
 }
 
-fn snake_case(name: &str) -> String {
-    let mut out = String::new();
-    for (i, c) in name.chars().enumerate() {
-        if c.is_uppercase() {
-            if i > 0 && !out.ends_with('_') {
-                out.push('_');
-            }
-            out.push(c.to_ascii_lowercase());
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 fn folder_name(path: &str) -> String {
     let trimmed = path.trim().trim_end_matches('/');
     let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
@@ -3200,7 +3185,7 @@ impl Javis {
             let implicit_table_rename = entity_src
                 .as_deref()
                 .filter(|src| !table_annotation_has_name(src))
-                .map(|_| (old_table.clone(), snake_case(&new_name)))
+                .map(|_| (old_table.clone(), analyzer::implicit_name(&proj.framework, &new_name)))
                 .filter(|(old_t, new_t)| old_t != new_t);
             let mut moves: Vec<(String, String)> = Vec::new();
             if moving {
@@ -3412,10 +3397,12 @@ impl Javis {
             let rel_has_column =
                 rel.as_ref().is_some_and(|r| r.kind == "ManyToOne" || (r.kind == "OneToOne" && r.owning));
             let explicit_join = rel.as_ref().is_some_and(|r| !r.join_column.is_empty());
+            let framework = proj.framework.clone();
+            let implicit = |name: &str| analyzer::implicit_name(&framework, name);
             let new_col = if is_relation {
-                if rel_has_column && !explicit_join { format!("{}_id", snake_case(&new_name)) } else { old_col.clone() }
-            } else if old_col == snake_case(&old) {
-                snake_case(&new_name)
+                if rel_has_column && !explicit_join { format!("{}_id", implicit(&new_name)) } else { old_col.clone() }
+            } else if old_col == implicit(&old) {
+                implicit(&new_name)
             } else {
                 old_col.clone()
             };
@@ -3446,7 +3433,7 @@ impl Javis {
                     let mut replaced = if f.path == efile {
                         let with_accessors = replace_field_accessors(&f.content, &entity_name, &old, &new_name);
                         let mut replaced = replace_field_identifiers(&with_accessors, &old, &new_name);
-                        if !is_relation && old_col == snake_case(&old) && new_col != old_col {
+                        if !is_relation && old_col == implicit(&old) && new_col != old_col {
                             let quoted_col = format!("\"{new_col}\"");
                             replaced = patch_column_attr(&replaced, &new_name, "name", &quoted_col);
                         }
@@ -4468,7 +4455,7 @@ mod tests {
         let p2 = state2.projects.iter().find(|p| p.id == pid).unwrap();
         let e2 = p2.entities.iter().find(|e| e.id == entity.id).unwrap();
         let f2 = e2.fields.iter().find(|f| f.name == "renamedField").unwrap();
-        assert_eq!(f2.column, snake_case("renamedField"));
+        assert_eq!(f2.column, "renamed_field");
         h.set_field_prop(pid.clone(), entity.id.clone(), "renamedField".into(), "unique".into(), "true".into())
             .unwrap();
         let state3 = h.state();

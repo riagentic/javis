@@ -13,6 +13,8 @@ pub struct Field {
     pub nullable: bool,
     pub unique: bool,
     pub length: String,
+    /// Mapped on its getter (JPA property access), not on the field.
+    pub on_getter: bool,
     pub annotations: Vec<String>,
 }
 
@@ -40,6 +42,10 @@ pub struct Entity {
     pub package: String,
     pub file: String,
     pub line: u32,
+    /// Class it extends, empty when none.
+    pub parent: String,
+    /// Fields its mapped base classes declare; edited where they are declared.
+    pub inherited: Vec<Field>,
     pub fields: Vec<Field>,
     pub annotations: Vec<String>,
 }
@@ -220,8 +226,12 @@ pub struct Project {
     pub database: String,
     pub db_url: String,
     pub server_port: String,
+    /// Path every route sits under (servlet context, Quarkus root, JAX-RS application), empty for `/`.
+    pub base_path: String,
     pub main_class: String,
     pub run_command: String,
+    /// Set when the person changed `run_command`: a rescan keeps theirs.
+    pub run_custom: bool,
     pub tags: Vec<String>,
     pub stats: Stats,
     pub entities: Vec<Entity>,
