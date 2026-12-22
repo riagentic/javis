@@ -17,3 +17,15 @@ network = []            # hosts aio may reach besides this machine: "api.example
 
 [ui]
 theme = "auto"          # aio's look for plain elements until assets/style.css holds a rule; "full": always; "tokens": never
+
+# The state holds the scanned projects with their sources: megabytes, on purpose.
+[budgets]
+state = "256MB"
+payload = "256MB"
+
+# Analyzing a whole project is one step, run on a scan and never per click.
+[perf.methods]
+"javis.boot" = 300
+"javis.resume" = 300
+"javis.scanned" = 300
+"javis.rescanned" = 300

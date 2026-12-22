@@ -244,7 +244,7 @@ pub struct Project {
     pub configs: Vec<ConfigItem>,
     pub dependencies: Vec<Dependency>,
     pub issues: Vec<Issue>,
-    pub files: Vec<SourceFile>,
+    pub files: aio::Big<Vec<SourceFile>>,
 }
 
 #[aio::data]

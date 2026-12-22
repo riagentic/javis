@@ -4612,7 +4612,7 @@ pub fn analyze_project(id: String, name: String, path: String, source: String, r
         configs,
         dependencies: build.dependencies,
         issues,
-        files: source_files,
+        files: source_files.into(),
     }
 }
 

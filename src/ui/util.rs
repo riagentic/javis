@@ -2,12 +2,32 @@
 
 use crate::model::*;
 
+/// Byte offset of `needle` in `hay`, ASCII case ignored, without copying either.
+pub fn find_ignore_case(hay: &str, needle: &str) -> Option<usize> {
+    let (h, n) = (hay.as_bytes(), needle.trim().as_bytes());
+    let first = *n.first()?;
+    let last = h.len().checked_sub(n.len())?;
+    (0..=last).find(|&i| h[i].eq_ignore_ascii_case(&first) && h[i..i + n.len()].eq_ignore_ascii_case(n))
+}
+
 pub fn matches(query: &str, haystack: &[&str]) -> bool {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return true;
     }
     haystack.iter().any(|h| h.to_lowercase().contains(&q))
+}
+
+/// What an entity class is to the database: its table, or its role when it has none.
+pub fn entity_role(e: &Entity) -> String {
+    let has = |a: &str| e.annotations.iter().any(|x| x == a);
+    if has("@MappedSuperclass") {
+        "@MappedSuperclass · fields for its subclasses".into()
+    } else if has("@Embeddable") {
+        "@Embeddable · part of its owner's table".into()
+    } else {
+        format!("table {}", e.table)
+    }
 }
 
 pub fn method_class(method: &str) -> &'static str {
@@ -23,7 +43,7 @@ pub fn method_class(method: &str) -> &'static str {
 
 pub fn kind_class(kind: &str) -> &'static str {
     match kind {
-        "client" => "k-client",
+        "client" | "clients" => "k-client",
         "controller" | "web" => "k-controller",
         "service" => "k-service",
         "repository" | "data" => "k-repo",
@@ -290,16 +310,27 @@ pub fn search_hits(p: &Project, query: &str) -> Vec<SearchHit> {
             );
         }
     }
-    for f in &p.files {
+    for f in p.files.iter() {
         if matches(q, &[&f.path, &f.kind]) {
             let name = f.path.rsplit('/').next().unwrap_or(&f.path).to_string();
             add("File", "❮❯", name, f.path.clone(), "source", "file", f.path.clone(), 0);
         }
     }
+    // Text inside the files: the first matching line of each, after everything named.
+    if q.len() >= 3 {
+        for f in p.files.iter() {
+            let Some(at) = find_ignore_case(&f.content, q) else { continue };
+            let line = f.content[..at].matches('\n').count() + 1;
+            let text = f.content.lines().nth(line - 1).unwrap_or("").trim().chars().take(90).collect::<String>();
+            add("Text", "≣", text, format!("{}:{line}", f.path), "source", "file", f.path.clone(), line as u32);
+        }
+    }
     let ql = q.to_lowercase();
     let rank = |h: &SearchHit| -> u8 {
         let l = h.label.to_lowercase();
-        if l == ql {
+        if h.kind == "Text" {
+            4
+        } else if l == ql {
             0
         } else if l.starts_with(&ql) {
             1
@@ -1154,7 +1185,8 @@ pub fn entity_layout(n: usize) -> (Vec<(f64, f64)>, f64, f64) {
     } else if n <= 9 {
         3
     } else {
-        4
+        // wider than tall, like the canvas
+        ((n as f64).sqrt() * 1.15).ceil().max(4.0) as usize
     };
     let pos = grid_positions(n, cols, ENTITY_W, ENTITY_H, 84.0, 68.0, 56.0);
     let rows = n.div_ceil(cols);
@@ -1174,7 +1206,7 @@ pub fn table_layout(tables: &[Table]) -> (Vec<(f64, f64)>, f64, f64) {
     } else if tables.len() <= 6 {
         2
     } else {
-        3
+        ((tables.len() as f64).sqrt() * 1.15).ceil().max(3.0) as usize
     };
     stacked_positions(&heights, cols, ER_W, 44.0, 46.0, 28.0, 12.0)
 }
@@ -1185,22 +1217,25 @@ pub fn bean_layer_label(layer: &str) -> &'static str {
         "service" => "Service · Business logic",
         "data" => "Data · Repositories",
         "messaging" => "Messaging · Event handlers",
+        "client" => "Clients · Other HTTP services",
         "config" => "Configuration",
         "component" => "Components",
         _ => "Other",
     }
 }
 
+/// Bean columns, left to right.
+pub const BEAN_LAYERS: [&str; 7] = ["web", "service", "data", "messaging", "client", "config", "component"];
+pub const BEAN_COL_GAP: f64 = 46.0;
+pub const BEAN_PAD: f64 = 36.0;
 pub const BEAN_W: f64 = 214.0;
 pub const BEAN_H: f64 = 92.0;
 
 /// Layout beans grouped by layer columns. Returns positions in bean order, stage width/height.
 pub fn bean_layout(beans: &[Bean]) -> (Vec<(f64, f64)>, f64, f64) {
-    let layers = ["web", "service", "data", "messaging", "client", "config", "component"];
-    let present: Vec<&str> = layers.iter().copied().filter(|l| beans.iter().any(|b| b.layer == *l)).collect();
+    let present: Vec<&str> = BEAN_LAYERS.iter().copied().filter(|l| beans.iter().any(|b| b.layer == *l)).collect();
     let cols = present.len().max(1);
-    let pad = 36.0;
-    let col_gap = 46.0;
+    let (pad, col_gap) = (BEAN_PAD, BEAN_COL_GAP);
     let top = 64.0;
     let mut positions = vec![(0.0, 0.0); beans.len()];
     let mut max_y = top;
@@ -1230,6 +1265,8 @@ pub fn flow_actor(step: &FlowStep) -> String {
         "client" => {
             if step.label.contains("message") || step.label.contains("Consume") {
                 if let Some((kind, _)) = step.label.split_once(" message") { kind.to_string() } else { "Broker".into() }
+            } else if step.label.starts_with("Timer") {
+                "Scheduler".into()
             } else {
                 "Client".into()
             }

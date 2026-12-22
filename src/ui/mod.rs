@@ -4,7 +4,8 @@ use crate::VIEWS;
 use crate::model::Project;
 use crate::prelude::*;
 use crate::ui::util::*;
-use aio::kit::{Chord, Modal, Tone, toast, use_global_key};
+use aio::kit::{Chord, Modal, Tone, WindowEvent, toast, use_global_key, use_window_event};
+use aio::ui::window::{Pick, pick};
 
 mod inspector;
 mod util;
@@ -16,10 +17,13 @@ pub use views::ViewHost;
 #[component]
 pub fn Shell() -> View {
     let open_dialog = signal(|| false);
+    let (left, right) = (signal(|| true), signal(|| true));
+    use_global_key(Chord::parse("mod+b").unwrap(), move |_| left.set(!left.get()));
+    use_global_key(Chord::parse("mod+i").unwrap(), move |_| right.set(!right.get()));
     rsx! {
         div { class: "javis-app",
-            Header { open_dialog: open_dialog }
-            div { class: "workspace",
+            Header { open_dialog, left, right }
+            div { class: format!("workspace{}{}", if left.get() { "" } else { " no-left" }, if right.get() { "" } else { " no-right" }),
                 aside { class: "sidebar left", "aria-label": "Projects and aspects",
                     ProjectsPanel { open_dialog: open_dialog }
                     AspectsPanel {}
@@ -39,12 +43,21 @@ pub fn Shell() -> View {
 
 // ------------------------------------------------------------------ header
 
+/// Go to a search result; a text match opens its file at the line.
+fn open_hit(hit: &SearchHit) -> bool {
+    if hit.kind == "Text" {
+        act!(open_source_at(hit.target_id.clone(), hit.line)).is_some()
+    } else {
+        act!(focus(hit.view.to_string(), hit.target_kind.to_string(), hit.target_id.clone())).is_some()
+    }
+}
+
 pub fn mod_key() -> &'static str {
     if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl K" }
 }
 
 #[component]
-fn Header(open_dialog: Signal<bool>) -> View {
+fn Header(open_dialog: Signal<bool>, left: Signal<bool>, right: Signal<bool>) -> View {
     let projects = part(|s| &s.projects);
     let active = part(|s| &s.active);
     let search = part(|s| &s.search);
@@ -112,6 +125,14 @@ fn Header(open_dialog: Signal<bool>) -> View {
                     onclick: move |_| { let _ = act!(forward()); },
                     "›"
                 }
+                button {
+                    class: "nav-btn", "data-t": "toggle-left", title: "Show or hide projects (Ctrl B)", "aria-label": "Projects panel",
+                    "aria-pressed": left.get().to_string(), onclick: move |_| left.set(!left.get()), "◧"
+                }
+                button {
+                    class: "nav-btn", "data-t": "toggle-right", title: "Show or hide the inspector (Ctrl I)", "aria-label": "Inspector panel",
+                    "aria-pressed": right.get().to_string(), onclick: move |_| right.set(!right.get()), "◨"
+                }
             }
             div { class: "topbar-context",
                 {match current.get() {
@@ -129,7 +150,7 @@ fn Header(open_dialog: Signal<bool>) -> View {
                 span { class: "search-icon", "⌕" }
                 input {
                     class: "global-search", "data-t": "global-search", r#type: "search", "aria-label": "Search entities, fields, beans, endpoints and configuration",
-                    placeholder: "Search or jump to anything… (model, source, config)",
+                    placeholder: "Search names and code…",
                     title: format!("Search ({})", mod_key()),
                     value: "{search}",
                     onmounted: move |e| *search_ref.write() = Some(e.data()),
@@ -162,7 +183,7 @@ fn Header(open_dialog: Signal<bool>) -> View {
                                 let cur = hit_cursor.get().min(len - 1);
                                 if let Some(hit) = hits.with(|h| h.get(cur).cloned()) {
                                     e.prevent_default();
-                                    if act!(focus(hit.view.to_string(), hit.target_kind.to_string(), hit.target_id)).is_some() {
+                                    if open_hit(&hit) {
                                         act!(set_search(String::new()));
                                         hit_cursor.set(0);
                                     }
@@ -190,7 +211,7 @@ fn Header(open_dialog: Signal<bool>) -> View {
                                     span { class: "search-palette-hint", "↑↓ move · Enter open · Esc close" }
                                 }
                                 if shown.is_empty() {
-                                    div { class: "search-palette-empty", "No matching entities, fields, beans, endpoints, tables, messages, flows, config keys or files." }
+                                    div { class: "search-palette-empty", "Nothing in this project matches, in names or in code." }
                                 } else {
                                     for (i, hit) in shown.into_iter().enumerate() {
                                         button {
@@ -198,11 +219,9 @@ fn Header(open_dialog: Signal<bool>) -> View {
                                             class: format!("search-hit{}", if i == cursor_now { " active" } else { "" }),
                                             "data-t": format!("search-hit-{i}"),
                                             onclick: {
-                                                let target_view = hit.view.to_string();
-                                                let target_kind = hit.target_kind.to_string();
-                                                let target_id = hit.target_id.clone();
+                                                let hit = hit.clone();
                                                 move |_| {
-                                                    if act!(focus(target_view.clone(), target_kind.clone(), target_id.clone())).is_some() {
+                                                    if open_hit(&hit) {
                                                         act!(set_search(String::new()));
                                                         hit_cursor.set(0);
                                                     }
@@ -256,7 +275,7 @@ fn ProjectsPanel(open_dialog: Signal<bool>) -> View {
                 button { class: "mini-icon-btn", title: "Open project folder", "data-t": "open-project-mini", onclick: move |_| open_dialog.set(true), "＋" }
             }
             div { class: "project-list",
-                for p in projects.get() {
+                for p in projects.with(|ps| ps.to_vec()) {
                     ProjectRow { key: "{p.id}", project: p }
                 }
             }
@@ -380,7 +399,15 @@ fn RightPanel() -> View {
 
 #[component]
 fn StatusBar() -> View {
+    let version = crate::APP_VERSION.get().copied().unwrap_or_default();
     let notice = part(|s| &s.notice);
+    // A refused write must not pass as a line in the status bar.
+    effect(move || {
+        let text = notice.get();
+        if text.starts_with("Nothing was written") {
+            toast(text, Tone::Error);
+        }
+    });
     let busy = part(|s| &s.busy);
     let projects = part(|s| &s.projects);
     let active = part(|s| &s.active);
@@ -397,7 +424,7 @@ fn StatusBar() -> View {
                     None => rsx! {},
                 }}
                 span { class: "status-chip", "Local · offline" }
-                span { class: "status-chip", "Javis 0.1" }
+                span { class: "status-chip", "Javis {version}" }
             }
         }
     }
@@ -411,6 +438,26 @@ fn OpenProjectModal(open_dialog: Signal<bool>) -> View {
     let close = move || {
         open_dialog.set(false);
         path.set(String::new());
+    };
+    // A project folder dropped anywhere on the window opens it.
+    use_window_event(move |e| {
+        if let WindowEvent::Dropped { paths, .. } = e
+            && let Some(p) = paths.first()
+            && act!(scan_path(p.to_string())).is_some()
+        {
+            open_dialog.set(false);
+            toast(format!("Scanning {p}…"), Tone::Info);
+        }
+    });
+    let browse = move || {
+        spawn(async move {
+            match pick(&Pick { title: "Choose a Java project folder".into(), folder: true, ..Default::default() }).await
+            {
+                Ok(Some(p)) => path.set(p),
+                Ok(None) => {}
+                Err(e) => toast(format!("No folder dialog here ({e}) — type the path instead"), Tone::Error),
+            }
+        });
     };
     let submit = move || {
         let p = path.get().trim().to_string();
@@ -448,28 +495,31 @@ fn OpenProjectModal(open_dialog: Signal<bool>) -> View {
             div { class: "open-modal",
                 p { class: "modal-desc", "Point Javis at any local Java, Jakarta EE / Java EE or Spring Boot project. It reads build files, Java sources, JPA annotations, SQL schemas, configs and messaging bindings — entirely offline." }
                 label { class: "field-label", "Project folder path" }
-                input {
-                    class: "edit-input large", "data-t": "project-path-input", "aria-label": "Project folder path",
-                    placeholder: "/home/you/projects/my-bank-app  or  ~/work/orders",
-                    value: "{path}",
-                    onmounted: move |e| {
-                        let el = e.data();
-                        spawn(async move { _ = el.set_focus(true).await });
-                    },
-                    oninput: move |e| path.set(e.value()),
-                    onkeydown: move |e| {
-                        if e.key() == Key::Enter {
-                            e.prevent_default();
-                            submit();
-                        }
-                    },
+                div { class: "edit-row",
+                    input {
+                        class: "edit-input large", "data-t": "project-path-input", "aria-label": "Project folder path",
+                        placeholder: "/home/you/projects/my-bank-app  or  ~/work/orders",
+                        value: "{path}",
+                        onmounted: move |e| {
+                            let el = e.data();
+                            spawn(async move { _ = el.set_focus(true).await });
+                        },
+                        oninput: move |e| path.set(e.value()),
+                        onkeydown: move |e| {
+                            if e.key() == Key::Enter {
+                                e.prevent_default();
+                                submit();
+                            }
+                        },
+                    }
+                    button { class: "btn", "data-t": "browse-folder", onclick: move |_| browse(), "Browse…" }
                 }
                 div { class: "modal-tags",
                     for s in supported { span { key: "{s}", class: "tag soft", "{s}" } }
                 }
                 div { class: "modal-note",
                     span { "◎ " }
-                    "Built-in examples live in memory; scanned folders are read from and patched directly on disk."
+                    "You can also drop a folder on the window. Scanning only reads; files change when you apply an edit in the right panel."
                 }
             }
         }

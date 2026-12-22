@@ -3,9 +3,17 @@
 use crate::model::*;
 use crate::prelude::*;
 use crate::ui::util::*;
-use aio::kit::{ZoomPan, fit_view};
+use aio::kit::{ZoomPan, ZoomView, fit_view};
 
 // ------------------------------------------------------------------ shared host
+
+/// The whole graph centred; one too big for the smallest scale starts at its top left corner instead
+/// of losing every edge.
+fn fitted(content: (f64, f64), viewport: (f64, f64), min_scale: f64) -> ZoomView {
+    let pad = 16.0;
+    let v = fit_view(content, viewport, pad, (min_scale, 1.0));
+    ZoomView { x: v.x.max(pad), y: v.y.max(pad), ..v }
+}
 
 /// Zoomable canvas that fits its content to the real mounted viewport on first render,
 /// instead of guessing the available space from the window width.
@@ -31,10 +39,19 @@ fn FittedZoom(
                 };
                 size.set(Some((w, h)));
             },
-            if let Some((w, h)) = size.get() {
+            // A new size fits the graph again.
+            onresize: move |e| {
+                let Ok(b) = e.data().get_border_box_size() else { return };
+                let now = size.get_untracked();
+                if now.is_some_and(|(w, h)| (w - b.width).abs() > 8.0 || (h - b.height).abs() > 8.0) && b.width > 0.0 {
+                    size.set(Some((b.width, b.height)));
+                }
+            },
+            for (w, h) in size.get() {
                 ZoomPan {
+                    key: "{w}x{h}",
                     class: class.clone(),
-                    initial: fit_view((content_width, content_height), (w, h), 16.0, (min_scale, 1.0)),
+                    initial: fitted((content_width, content_height), (w, h), min_scale),
                     {children}
                 }
             }
@@ -113,12 +130,14 @@ pub fn OverviewView(project: Project, search: String) -> View {
         })
         .count();
     let pid = p.id.clone();
-    let pid_log = pid.clone();
     let pid_stop = pid.clone();
     let pid_stop_owner = pid.clone();
     let pid_health = pid.clone();
     let pid_clear = pid.clone();
-    let run_command = p.run_command.clone();
+    let command = signal(|| p.run_command.clone());
+    let command_saved = p.run_command.clone();
+    let command_run = p.run_command.clone();
+    let pid_command = pid.clone();
     let run_status = part(|s| &s.run_status);
     let run_project = part(|s| &s.run_project);
     rsx! {
@@ -205,28 +224,35 @@ pub fn OverviewView(project: Project, search: String) -> View {
                         div { class: "card-head", h3 { "Run & observe" } }
                         if p.source == "disk" {
                             div { class: "run-row",
-                                button { class: "btn primary", "data-t": "run-project", disabled: run_status.with(|s| s.starts_with("running") || s.starts_with("starting") || s.starts_with("stopping")), onclick: move |_| { let id = pid.clone(); if act!(run_project(id)).is_some() { aio::kit::toast(format!("Launching {}", run_command), aio::kit::Tone::Info); } }, "▶ Run project" }
+                                button { class: "btn primary", "data-t": "run-project", disabled: run_status.with(|s| s.starts_with("running") || s.starts_with("starting") || s.starts_with("stopping")), onclick: move |_| { let id = pid.clone(); if act!(run_project(id)).is_some() { aio::kit::toast(format!("Launching {command_run}"), aio::kit::Tone::Info); } }, "▶ Run project" }
                                 button { class: "btn", "data-t": "stop-project", disabled: run_status.with(|s| !s.starts_with("running")) || run_project.with({ let id = pid_stop_owner.clone(); move |r| r != &id }), title: "Stop the running process group", onclick: move |_| { let id = pid_stop.clone(); if act!(stop_project(id)).is_some() { aio::kit::toast("Stopping project…", aio::kit::Tone::Info); } }, "■ Stop" }
                                 button { class: "btn", "data-t": "check-health", onclick: move |_| { let id = pid_health.clone(); if act!(check_health(id)).is_some() { aio::kit::toast("Checking health…", aio::kit::Tone::Info); } }, "Check health" }
-                                button { class: "btn", "data-t": "read-run-log", disabled: run_project.with({ let id = pid_log.clone(); move |r| r != &id }), onclick: move |_| { let id = pid_log.clone(); act!(read_run_log(id)); }, "Refresh log" }
                                 button { class: "btn ghost", disabled: run_project.with({ let id = pid_clear.clone(); move |r| r != &id }), onclick: move |_| act!(clear_run()), "Clear" }
                             }
                         } else {
                             div { class: "builtin-note", "Built-in snapshot · scan a local folder in the left panel to run and monitor it live." }
                         }
-                        div { class: "command-box",
-                            span { class: "command-label", "Command" }
-                            code { "{p.run_command}" }
+                        if p.source == "disk" {
+                            div { class: "command-box",
+                                span { class: "command-label", "Command" }
+                                input { class: "edit-input", "data-t": "run-command-input", "aria-label": "Run command", placeholder: "./mvnw spring-boot:run", value: "{command}", oninput: move |ev| command.set(ev.value()) }
+                                button { class: "btn small", "data-t": "save-run-command", disabled: command.get().trim().is_empty() || command.get().trim() == command_saved, onclick: move |_| act!(set_run_command(pid_command.clone(), command.get())), "Save" }
+                            }
+                        } else {
+                            div { class: "command-box",
+                                span { class: "command-label", "Command" }
+                                code { "{p.run_command}" }
+                            }
                         }
                         div { class: "meta-grid",
                             MetaItem { label: "Build", value: p.build_tool.clone().if_empty("—") }
-                            MetaItem { label: "Java", value: p.java_version.clone() }
+                            MetaItem { label: "Java", value: p.java_version.clone().if_empty("—") }
                             MetaItem { label: "Port", value: p.server_port.clone().if_empty("—") }
                             MetaItem { label: "Main class", value: p.main_class.clone().if_empty("—") }
                             MetaItem { label: "Packaging", value: p.packaging.clone() }
                             MetaItem { label: "Source", value: if p.source == "disk" { "Local project" } else { "Built-in example" }.to_string() }
                         }
-                        RunStatusPanel { project_id: p.id.clone(), source: p.source.clone() }
+                        RunStatusPanel { project_id: p.id.clone(), path: p.path.clone() }
                     }
                 }
 
@@ -291,20 +317,44 @@ fn MetaItem(label: String, value: String) -> View {
     }
 }
 
+/// Status and live log of the started command: read every second and a half while it runs, so a
+/// crash or a finished build shows without asking.
 #[component]
-fn RunStatusPanel(project_id: String, source: String) -> View {
+fn RunStatusPanel(project_id: String, path: String) -> View {
     let owner = part(|s| &s.run_project);
     let status = part(|s| &s.run_status);
-    let log = part(|s| &s.run_log);
-    let _ = source;
+    let log = signal(String::new);
+    let mine = {
+        let id = project_id.clone();
+        memo(move || owner.with(|r| *r == id) && !status.get().is_empty())
+    };
+    let running = memo(move || mine.get() && status.with(|s| s.starts_with("running")));
+    let read = callback(move |()| {
+        let (id, cwd, now) = (project_id.clone(), path.clone(), status.get_untracked());
+        spawn(async move {
+            let (alive, text) = crate::watch_run(id.clone(), cwd, now.clone()).await;
+            log.set(text);
+            if !alive && now.starts_with("running") && status.get_untracked() == now {
+                let pid = now.split(" · ").nth(1).unwrap_or("").to_string();
+                act!(run_stopped(id, format!("exited · {pid}")));
+            }
+        });
+    });
+    effect(move || {
+        if mine.get() {
+            read.call(());
+        }
+    });
+    aio::kit::use_interval(std::time::Duration::from_millis(1500), running, move || read.call(()));
     rsx! {
-        if owner.with(|r| r == &project_id) && (!status.get().is_empty() || !log.get().is_empty()) {
+        if mine.get() {
             div { class: "run-panel",
-                if !status.get().is_empty() {
-                    div { class: "run-status", span { class: "pulse-dot" } span { "{status}" } }
+                div { class: "run-status", "data-t": "run-status",
+                    if running.get() { span { class: "pulse-dot" } }
+                    span { "{status}" }
                 }
                 if !log.get().is_empty() {
-                    pre { class: "run-log", "{log}" }
+                    pre { class: "run-log", "data-t": "run-log", "{log}" }
                 }
             }
         }
@@ -385,7 +435,8 @@ pub fn EntitiesView(project: Project, search: String) -> View {
             let dim =
                 !matches(&q, &[&e.name, &e.table]) && !e.fields.iter().any(|f| matches(&q, &[&f.name, &f.column]));
             let rel_count = p.relations.iter().filter(|r| r.from == e.name || r.to == e.name).count();
-            let pk: Vec<String> = e.fields.iter().filter(|f| f.is_id).map(|f| f.name.clone()).collect();
+            let pk: Vec<String> =
+                e.inherited.iter().chain(&e.fields).filter(|f| f.is_id).map(|f| f.name.clone()).collect();
             let preview: Vec<Field> = e
                 .fields
                 .iter()
@@ -484,7 +535,7 @@ fn EntityNode(
                 span { class: "entity-node-icon", "▣" }
                 span { class: "entity-node-name", "{e.name}" }
             }
-            div { class: "entity-node-table", "{e.table}" }
+            div { class: "entity-node-table", "{entity_role(&e)}" }
             div { class: "entity-node-fields",
                 if let Some(pk_name) = pk.first().cloned() {
                     div { class: "entity-field-row pk", span { class: "key-chip", "PK" } span { "{pk_name}" } }
@@ -492,7 +543,7 @@ fn EntityNode(
                 for f in preview { div { key: "{f.name}", class: "entity-field-row", span { class: "field-name", "{f.name}" }, span { class: "field-type", "{f.ty}" } } }
             }
             div { class: "entity-node-foot",
-                span { "{e.fields.len()} fields" }
+                span { "{e.fields.len() + e.inherited.len()} fields" }
                 if rel_count > 0 { span { class: "rel-chip", "{rel_count} relations" } }
             }
         }
@@ -676,12 +727,11 @@ pub fn BeansView(project: Project, search: String) -> View {
     let q = search;
     let sel = part(|s| &s.selection);
     let (pos, width, height) = bean_layout(&p.beans);
-    let layers = ["web", "service", "data", "messaging", "client", "config", "component"];
-    let present: Vec<&str> = layers.iter().copied().filter(|l| p.beans.iter().any(|b| b.layer == *l)).collect();
+    let present: Vec<&str> = BEAN_LAYERS.iter().copied().filter(|l| p.beans.iter().any(|b| b.layer == *l)).collect();
     let layer_headers: Vec<(String, f64, String)> = present
         .iter()
         .enumerate()
-        .map(|(i, l)| (l.to_string(), 48.0 + i as f64 * (BEAN_W + 64.0), kind_class(l).to_string()))
+        .map(|(i, l)| (l.to_string(), BEAN_PAD + i as f64 * (BEAN_W + BEAN_COL_GAP), kind_class(l).to_string()))
         .collect();
     let mut di_edges: Vec<(String, String, String)> = Vec::new();
     for (i, b) in p.beans.iter().enumerate() {
@@ -894,10 +944,11 @@ pub fn FlowsView(project: Project, search: String) -> View {
         .collect();
     let sel = part(|s| &s.selection);
     let total = p.flows.len();
-    let flow_count = p.flows.iter().filter(|f| f.trigger_kind == "message").count();
+    let kinds = |kind: &str| p.flows.iter().filter(|f| f.trigger_kind == kind).count();
+    let (http, consumers, jobs) = (kinds("endpoint"), kinds("message"), kinds("schedule"));
     rsx! {
         div { class: "view flows-view",
-            ViewToolbar { title: "Application flows", subtitle: format!("{} traced flows · {} endpoint flows · {} message-consumer flows · click any step", total, total - flow_count, flow_count), search: q.clone() }
+            ViewToolbar { title: "Application flows", subtitle: format!("{total} traced flows · {http} from endpoints · {consumers} from messages · {jobs} scheduled jobs · click any step"), search: q.clone() }
             div { class: "flow-strip",
                 for (fi, f) in flows.clone().into_iter().enumerate() {
                     FlowCard { key: "{f.id}", index: fi, flow: f }
@@ -977,8 +1028,11 @@ fn FlowCard(index: usize, flow: Flow) -> View {
     let sel = part(|s| &s.selection);
     let f = flow;
     let fid = f.id.clone();
-    let kind_label = if f.trigger_kind == "message" { "message" } else { "HTTP" };
-    let fk = if f.trigger_kind == "message" { "k-msg" } else { "k-controller" };
+    let (kind_label, fk) = match f.trigger_kind.as_str() {
+        "message" => ("message", "k-msg"),
+        "schedule" => ("job", "k-config"),
+        _ => ("HTTP", "k-controller"),
+    };
     rsx! {
         button {
             class: sel.with(|s| format!("flow-card{}{}", if (s.kind == "flow" && s.id == f.id) || (s.kind == "step" && s.id.rsplit_once('#').map(|(x, _)| x == f.id).unwrap_or(false)) { " active" } else { "" }, "")),
@@ -1368,6 +1422,18 @@ pub fn ConfigView(project: Project, search: String) -> View {
         .map(|cat| ((*cat).to_string(), items.iter().filter(|c| c.category == *cat).cloned().collect::<Vec<_>>()))
         .filter(|(_, group)| !group.is_empty())
         .collect();
+    let mut profiles: Vec<String> = Vec::new();
+    for c in &p.configs {
+        let name = c.file.rsplit('/').next().unwrap_or("");
+        let of_file = name.strip_prefix("application-").and_then(|n| n.rsplit_once('.')).map(|(n, _)| n);
+        let of_key = c.key.strip_prefix('%').and_then(|k| k.split_once('.')).map(|(n, _)| n);
+        if let Some(profile) = of_file.or(of_key)
+            && !profiles.iter().any(|x| x == profile)
+        {
+            profiles.push(profile.to_string());
+        }
+    }
+    let profiles = if profiles.is_empty() { "default".to_string() } else { profiles.join(", ") };
     rsx! {
         div { class: "view list-view",
             ViewToolbar { title: "Configuration", subtitle: format!("{} keys · {} · click a key to edit its value in the right panel", p.stats.configs, p.database.clone().if_empty("no datasource")), search: q.clone() }
@@ -1375,7 +1441,7 @@ pub fn ConfigView(project: Project, search: String) -> View {
                 div { class: "config-info-strip",
                     span { class: "info-pill", span { class: "info-label", "Datasource" } span { class: "info-value", "{p.db_url.clone().if_empty(\"—\")}" } }
                     span { class: "info-pill", span { class: "info-label", "Port" } span { class: "info-value", "{p.server_port.clone().if_empty(\"—\")}" } }
-                    span { class: "info-pill", span { class: "info-label", "Profiles" } span { class: "info-value", "default" } }
+                    span { class: "info-pill", span { class: "info-label", "Profiles" } span { class: "info-value", "{profiles}" } }
                 }
                 if items.is_empty() {
                     {empty_state("No configuration keys", "This project ships no properties, YAML or persistence config.")}
@@ -1450,12 +1516,12 @@ pub fn DependenciesView(project: Project, search: String) -> View {
         .collect();
     rsx! {
         div { class: "view list-view",
-            ViewToolbar { title: "Dependencies & stack", subtitle: format!("{} · {} · Java {} · {} dependencies", p.build_tool.clone().if_empty("Build"), p.framework, p.java_version, p.stats.dependencies), search: q.clone() }
+            ViewToolbar { title: "Dependencies & stack", subtitle: format!("{} · {} · Java {} · {} dependencies", p.build_tool.clone().if_empty("Build"), p.framework, p.java_version.clone().if_empty("—"), p.stats.dependencies), search: q.clone() }
             div { class: "view-body",
                 div { class: "build-card",
                     MetaItem { label: "Build tool", value: p.build_tool.clone().if_empty("—") }
                     MetaItem { label: "Artifact", value: format!("{}:{}", p.group_id.clone().if_empty("—"), p.artifact_id.clone().if_empty(&p.name)) }
-                    MetaItem { label: "Java", value: p.java_version.clone() }
+                    MetaItem { label: "Java", value: p.java_version.clone().if_empty("—") }
                     MetaItem { label: "Packaging", value: p.packaging.clone() }
                     MetaItem { label: "Framework", value: p.framework.clone() }
                     MetaItem { label: "Database", value: p.database.clone().if_empty("—") }
@@ -1482,7 +1548,7 @@ fn DepGroup(cat: String, group: Vec<Dependency>) -> View {
             }
             div { class: "dep-grid",
                 for (di, d) in group.into_iter().enumerate() {
-                    DepCard { key: "{d.artifact}", index: di, dep: d.clone() }
+                    DepCard { key: "{dep_id(&d)}", index: di, dep: d.clone() }
                 }
             }
         }
@@ -1518,7 +1584,15 @@ pub fn SourceView(project: Project, search: String) -> View {
     let wrap = signal(|| false);
     let font_size = signal(|| 11u8);
     let goto_line = signal(String::new);
-    let files: Vec<SourceFile> = p.files.iter().filter(|f| matches(&q, &[&f.path, &f.content])).cloned().collect();
+    let all_shown = q.trim().is_empty();
+    // (path, kind, lines, whether the text matches)
+    let files: Vec<(String, String, u32, bool)> = p
+        .files
+        .iter()
+        .map(|f| (f, !all_shown && find_ignore_case(&f.content, &q).is_some()))
+        .filter(|(f, hit)| all_shown || *hit || matches(&q, &[&f.path]))
+        .map(|(f, hit)| (f.path.clone(), f.kind.clone(), f.lines, hit))
+        .collect();
     effect(move || {
         let line = source_line.get();
         let s = sel.get();
@@ -1538,8 +1612,8 @@ pub fn SourceView(project: Project, search: String) -> View {
                     if files.is_empty() {
                         div { class: "source-empty-note", "No files match the search." }
                     }
-                    for f in files.clone() {
-                        FileRow { key: "{f.path}", file: f }
+                    for (path, kind, lines, matched) in files.clone() {
+                        FileRow { key: "{path}", path, kind, lines, matched }
                     }
                 }
                 div { class: "source-main",
@@ -1549,7 +1623,11 @@ pub fn SourceView(project: Project, search: String) -> View {
                         let chosen: Option<SourceFile> = if s.kind == "file" {
                             p.files.iter().find(|f| f.path == s.id).cloned()
                         } else {
-                            files.iter().find(|f| f.kind == "Java").cloned().or_else(|| p.files.first().cloned())
+                            files
+                                .iter()
+                                .find(|(_, kind, ..)| kind == "Java")
+                                .or(files.first())
+                                .and_then(|(path, ..)| p.files.iter().find(|f| f.path == *path).cloned())
                         };
                         match chosen {
                             Some(f) => {
@@ -1688,12 +1766,10 @@ fn CodeSegView(seg: CodeSeg, query: String) -> View {
 }
 
 #[component]
-fn FileRow(file: SourceFile) -> View {
+fn FileRow(path: String, kind: String, lines: u32, matched: bool) -> View {
     let sel = part(|s| &s.selection);
-    let search = part(|s| &s.search);
-    let f = file;
-    let id = f.path.clone();
-    let kind_icon = match f.kind.as_str() {
+    let id = path.clone();
+    let kind_icon = match kind.as_str() {
         "Java" => "☕",
         "Build" => "⚙",
         "SQL" => "▤",
@@ -1703,12 +1779,12 @@ fn FileRow(file: SourceFile) -> View {
         _ => "•",
     };
     rsx! {
-        button { class: format!("file-row{}{}", sel.with(|s| (if s.kind == "file" && s.id == f.path { " active" } else { "" }).to_string()), if f.content.to_lowercase().contains(&search.get().to_lowercase()) && !search.get().trim().is_empty() { " matched" } else { "" }),
-            "data-t": format!("file-{}", f.path),
+        button { class: format!("file-row{}{}", sel.with(|s| if s.kind == "file" && s.id == path { " active" } else { "" }), if matched { " matched" } else { "" }),
+            "data-t": format!("file-{path}"),
             onclick: move |_| act!(select("file".into(), id.clone())),
             span { class: "file-icon", "{kind_icon}" }
-            span { class: "file-path", "{f.path}" }
-            span { class: "file-lines", "{f.lines}" }
+            span { class: "file-path", "{path}" }
+            span { class: "file-lines", "{lines}" }
         }
     }
 }
@@ -1760,5 +1836,19 @@ fn IssueCard(index: usize, issue: Issue) -> View {
             }
             button { class: "btn small", onclick: move |_| act!(jump_issue(id.clone())), "Inspect →" }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_graph_too_big_to_fit_starts_at_its_corner() {
+        let small = fitted((400.0, 300.0), (800.0, 600.0), 0.35);
+        assert_eq!((small.x, small.y, small.scale), (200.0, 150.0, 1.0));
+        let wide = fitted((4000.0, 300.0), (260.0, 220.0), 0.35);
+        assert_eq!((wide.x, wide.scale), (16.0, 0.35));
+        assert!(wide.y > 16.0);
     }
 }

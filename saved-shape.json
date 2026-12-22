@@ -2,13 +2,13 @@
   "javis": {
     "fields": {
       "active": "string",
+      "analysis": "number",
       "booted": "bool",
       "busy": "bool",
       "nav_back": [],
       "nav_forward": [],
       "notice": "string",
       "projects": [],
-      "run_log": "string",
       "run_project": "string",
       "run_status": "string",
       "search": "string",
@@ -33,6 +33,8 @@
       "set_active",
       "scan_path",
       "scanned",
+      "rescanned",
+      "set_run_command",
       "refresh_project",
       "remove_project",
       "rename_entity",
@@ -43,7 +45,6 @@
       "rename_endpoint",
       "rename_bean",
       "update_config",
-      "patched",
       "open_endpoint_flow",
       "open_source",
       "open_source_at",
@@ -54,11 +55,13 @@
       "run_stopped",
       "check_health",
       "health_checked",
-      "read_run_log",
-      "run_log_loaded",
       "clear_run"
     ],
-    "retired": [],
+    "retired": [
+      "patched",
+      "read_run_log",
+      "run_log_loaded"
+    ],
     "version": 1
   }
 }

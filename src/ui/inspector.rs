@@ -43,6 +43,7 @@ fn EmptyInspector() -> View {
                     div { span { kbd { "Scroll" } } span { "Zoom at pointer" } }
                     div { span { kbd { "+ − 0" } } span { "Zoom in / out / reset when graph focused" } }
                     div { span { kbd { {crate::ui::mod_key()} } } span { "Search everything (top bar)" } }
+                    div { span { kbd { "Ctrl B / I" } } span { "Hide the side panels" } }
                     div { span { kbd { "Esc" } } span { "Clear the search query" } }
                 }
             }
@@ -219,7 +220,7 @@ fn ProjectSummary(project: Project) -> View {
                 div { class: "badge-row",
                     span { class: format!("fw-badge {}", framework_class(&p)), "{p.framework}" }
                     span { class: "soft-badge", "{p.build_tool}" }
-                    span { class: "soft-badge", "Java {p.java_version}" }
+                    span { class: "soft-badge", "Java {p.java_version.clone().if_empty(\"—\")}" }
                 }
                 p { class: "inspector-desc", "{p.description}" }
             }
@@ -320,8 +321,10 @@ fn EntityInspector(project_id: String, entity: Entity, relations: Vec<Relation>,
         })
         .collect();
     let relation_total = outgoing.len() + incoming.len();
+    let parent_id = format!("entity:{}", e.parent);
+    let parent_known = entities.iter().any(|x| x.id == parent_id);
     rsx! {
-        InspectorFrame { title: e.name.clone(), subtitle: format!("@Entity · {}", e.table), badge: "ENTITY", badge_class: "b-blue",
+        InspectorFrame { title: e.name.clone(), subtitle: entity_role(&e), badge: "ENTITY", badge_class: "b-blue",
             div { class: "inspector-section",
                 div { class: "badge-row",
                     span { class: "soft-badge", "{e.package}" }
@@ -336,7 +339,7 @@ fn EntityInspector(project_id: String, entity: Entity, relations: Vec<Relation>,
                     input { class: "edit-input", "data-t": "entity-name-input", "aria-label": "Entity class name", value: "{name}", oninput: move |ev| name.set(ev.value()), placeholder: "Entity class" }
                     button { class: "btn small primary", "data-t": "rename-entity", disabled: name.get().trim().is_empty() || name.get() == e.name, onclick: move |_| {
                         if act!(rename_entity(pid1.clone(), eid.clone(), name1.get())).is_some() {
-                            aio::kit::toast("Entity renamed — source files updated", aio::kit::Tone::Success);
+                            aio::kit::toast("Entity renamed", aio::kit::Tone::Success);
                         }
                     }, "Rename" }
                 }
@@ -345,7 +348,7 @@ fn EntityInspector(project_id: String, entity: Entity, relations: Vec<Relation>,
                     input { class: "edit-input", "data-t": "table-name-input", "aria-label": "Database table name", value: "{table}", oninput: move |ev| table.set(ev.value()), placeholder: "table_name" }
                     button { class: "btn small primary", "data-t": "rename-table", disabled: table.get().trim().is_empty() || table.get() == e.table, onclick: move |_| {
                         if act!(set_table_name(pid2.clone(), eid2.clone(), table1.get())).is_some() {
-                            aio::kit::toast("Table renamed — source updated", aio::kit::Tone::Success);
+                            aio::kit::toast("Table renamed", aio::kit::Tone::Success);
                         }
                     }, "Apply" }
                 }
@@ -369,6 +372,17 @@ fn EntityInspector(project_id: String, entity: Entity, relations: Vec<Relation>,
                 div { class: "field-list",
                     for f in e.fields.clone() {
                         FieldCard { key: "{f.name}", entity_id: e.id.clone(), field: f }
+                    }
+                }
+            }
+            if !e.inherited.is_empty() {
+                div { class: "inspector-section", "data-t": "inherited-fields",
+                    div { class: "section-title-row", h4 { "Inherited fields" }, span { class: "count-badge", "{e.inherited.len()}" } }
+                    div { class: "prop-card",
+                        for f in e.inherited.clone() { PropRow { key: "{f.name}", label: f.name.clone(), value: format!("{} · {}", f.ty, f.column) } }
+                    }
+                    if parent_known {
+                        button { class: "back-link", "data-t": "open-parent", onclick: move |_| act!(select("entity".into(), parent_id.clone())), "Edit them in {e.parent} →" }
                     }
                 }
             }
@@ -914,7 +928,7 @@ fn ConfigInspector(project_id: String, item: ConfigItem) -> View {
                 div { class: "edit-row end",
                     button { class: "btn small primary", "data-t": "apply-config", disabled: value.get().trim().is_empty() || value.get().trim() == c.value, onclick: move |_| {
                         if act!(update_config(pid.clone(), iid.clone(), val1.get())).is_some() {
-                            aio::kit::toast("Configuration updated — source patched", aio::kit::Tone::Success);
+                            aio::kit::toast("Configuration updated", aio::kit::Tone::Success);
                         }
                     }, "Apply value" }
                 }

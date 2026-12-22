@@ -6,6 +6,7 @@ use aio_shell::Start;
 fn main() -> std::io::Result<()> {
     let cfg = aio::config!();
     let Start::Run(dirs) = aio_shell::start(&cfg, aio::app_version!())? else { return Ok(()) };
+    _ = app::APP_VERSION.set(aio::app_version!());
     _ = app::SOURCE.set(aio::Source::for_app(&cfg, &dirs)?);
     aio_shell::run(app::App, aio_shell::Window { width: 1440, height: 920, ..aio_shell::Window::of(&cfg) }, &dirs)
 }

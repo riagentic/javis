@@ -5,10 +5,11 @@
 pub mod analyzer;
 pub mod examples;
 pub mod model;
+
 pub mod ui;
 
 use aio::ui::prelude::*;
-use aio::{Cx, Effect, Handle, ensure, reject};
+use aio::{Big, Cx, Effect, Handle, ensure, reject};
 use model::*;
 use std::time::Duration;
 
@@ -26,10 +27,18 @@ pub const VIEWS: &[(&str, &str, &str)] = &[
     ("issues", "Insights", "⚠"),
 ];
 
-#[aio::cell(persist, coalesce, id = "javis")]
+/// Raised when the analyzer reads projects differently: saved examples are then analyzed again.
+const ANALYSIS: u32 = 1;
+
+/// The version this build reports, set by the launcher.
+pub static APP_VERSION: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+
+#[aio::cell(persist, coalesce, id = "javis", retire_methods = ["patched", "read_run_log", "run_log_loaded"])]
 pub struct Javis {
     pub booted: bool,
-    pub projects: Vec<Project>,
+    /// The [`ANALYSIS`] the built-in examples were analyzed with.
+    pub analysis: u32,
+    pub projects: Big<Vec<Project>>,
     pub active: String,
     pub view: String,
     pub selection: Selection,
@@ -38,12 +47,9 @@ pub struct Javis {
     pub notice: String,
     pub run_project: String,
     pub run_status: String,
-    pub run_log: String,
-    #[transient]
+    // Cleared by `resume`; saved because a scan, whose files stay out of the event log, changes them.
     pub source_line: u32,
-    #[transient]
     pub nav_back: Vec<NavLocation>,
-    #[transient]
     pub nav_forward: Vec<NavLocation>,
 }
 
@@ -1592,6 +1598,25 @@ fn table_annotation_has_name(content: &str) -> bool {
 }
 
 /// Keep flow step labels/details and insight text in sync with a table rename.
+/// The tables an entity's columns land in: its own, or those of the entities extending a mapped superclass.
+fn tables_of(proj: &Project, eidx: usize) -> Vec<String> {
+    let e = &proj.entities[eidx];
+    if analyzer::is_persistent(e) {
+        return vec![e.table.clone()];
+    }
+    let mut names = vec![e.name.as_str()];
+    let mut tables = Vec::new();
+    while let Some(parent) = names.pop() {
+        for child in proj.entities.iter().filter(|c| c.parent == parent) {
+            names.push(&child.name);
+            if analyzer::is_persistent(child) {
+                tables.push(child.table.clone());
+            }
+        }
+    }
+    tables
+}
+
 fn rename_table_in_flows(proj: &mut Project, old_table: &str, new_table: &str) {
     if old_table == new_table {
         return;
@@ -2706,33 +2731,135 @@ async fn blocking_scan(path: String) -> ScanOutcome {
     }
 }
 
+/// One file of an edit: written at `path` only while the file it came from still holds `before`.
+#[derive(Clone, Debug, PartialEq)]
+struct SourceEdit {
+    path: String,
+    /// The file's path before a rename; the same as `path` otherwise.
+    from: String,
+    before: String,
+    after: String,
+}
+
+/// Write edits to a project folder, all or none: a file changed since the scan refuses the whole edit.
 #[cfg(not(target_arch = "wasm32"))]
-async fn blocking_write(
-    root: String,
+fn write_edits(root: &std::path::Path, edits: &[SourceEdit]) -> Result<usize, String> {
+    // Beside the target, then renamed over it: a crash never leaves half a file.
+    fn replace(target: &std::path::Path, content: &str) -> std::io::Result<()> {
+        let target = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        let name = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let temp = target.with_file_name(format!(".{name}.javis-tmp"));
+        std::fs::write(&temp, content)?;
+        let done = match std::fs::metadata(&target) {
+            Ok(m) => std::fs::set_permissions(&temp, m.permissions()),
+            Err(_) => Ok(()),
+        }
+        .and_then(|()| std::fs::rename(&temp, &target));
+        if done.is_err() {
+            _ = std::fs::remove_file(&temp);
+        }
+        done
+    }
+    for e in edits {
+        let now = std::fs::read_to_string(root.join(&e.from)).map_err(|err| format!("{}: {err}", e.from))?;
+        if now != e.before {
+            return Err(format!("{} changed on disk since it was scanned", e.from));
+        }
+        if e.path != e.from && root.join(&e.path).exists() {
+            return Err(format!("{} already exists", e.path));
+        }
+    }
+    for (i, e) in edits.iter().enumerate() {
+        let written = replace(&root.join(&e.path), &e.after)
+            .and_then(|()| if e.path == e.from { Ok(()) } else { std::fs::remove_file(root.join(&e.from)) });
+        if let Err(err) = written {
+            for done in &edits[..=i] {
+                _ = replace(&root.join(&done.from), &done.before);
+                if done.path != done.from {
+                    _ = std::fs::remove_file(root.join(&done.path));
+                }
+            }
+            return Err(format!("{}: {err}", e.path));
+        }
+    }
+    Ok(edits.len())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn blocking_write(root: String, edits: Vec<SourceEdit>) -> Result<usize, String> {
+    match aio::rt().spawn_blocking(move || write_edits(std::path::Path::new(&root), &edits)).await {
+        Ok(r) => r,
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Write an edit's files, then read the folder again: the model always shows what is on disk,
+/// also after a refused write.
+fn save_sources(
+    cx: &Cx,
+    proj: &Project,
+    before: &[SourceFile],
     changes: Vec<(String, String)>,
     moves: Vec<(String, String)>,
-) -> Result<usize, String> {
+    what: String,
+) {
+    let edits: Vec<SourceEdit> = changes
+        .into_iter()
+        .filter_map(|(path, after)| {
+            let from = moves.iter().find(|(_, to)| *to == path).map(|(from, _)| from.clone()).unwrap_or(path.clone());
+            let before = before.iter().find(|f| f.path == from)?.content.clone();
+            Some(SourceEdit { path, from, before, after })
+        })
+        .collect();
+    let (root, id) = (proj.path.clone(), proj.id.clone());
+    cx.run(
+        Effect::new("write_sources", move |h: Handle<Javis>| async move {
+            let msg = match blocking_write(root.clone(), edits).await {
+                Ok(n) => format!("Saved {n} file(s) · {what}"),
+                Err(e) => format!("Nothing was written: {e}. Showing the files as they are now"),
+            };
+            let outcome = blocking_scan(root).await;
+            _ = h.rescanned(id, outcome, msg);
+        })
+        .timeout(Duration::from_secs(90)),
+    );
+}
+
+/// Whether a class rename may touch this file: not when `name` there is another package's class.
+fn names_project_type(content: &str, package: &str, name: &str) -> bool {
+    !strip_java_comments(content).lines().any(|l| {
+        l.trim().strip_prefix("import ").is_some_and(|i| {
+            let i = i.trim_end().trim_end_matches(';').trim();
+            i.strip_suffix(name).and_then(|p| p.strip_suffix('.')).is_some_and(|p| p != package)
+        })
+    })
+}
+
+/// How many source files declare a type of this name.
+fn declaring_files(files: &[SourceFile], name: &str) -> usize {
+    let declares = |content: &str| {
+        let toks = java_tokens(content);
+        let word = |t: &JavaTok| &content[t.start..t.end];
+        toks.windows(2).any(|w| matches!(word(&w[0]), "class" | "interface" | "enum" | "record") && word(&w[1]) == name)
+    };
+    files.iter().filter(|f| f.path.ends_with(".java") && f.content.contains(name) && declares(&f.content)).count()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn blocking_run(cwd: String, command: String, log_path: String) -> Result<String, String> {
     let task = move || {
-        let base = std::path::Path::new(&root);
-        let mut n = 0usize;
-        for (from, to) in &moves {
-            let src = base.join(from);
-            let dst = base.join(to);
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| format!("{to}: {e}"))?;
-            }
-            std::fs::rename(&src, &dst).map_err(|e| format!("{from} → {to}: {e}"))?;
-            n += 1;
-        }
-        for (rel, content) in &changes {
-            let target = base.join(rel);
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| format!("{rel}: {e}"))?;
-            }
-            std::fs::write(&target, content).map_err(|e| format!("{rel}: {e}"))?;
-            n += 1;
-        }
-        Ok::<usize, String>(n)
+        let log = std::fs::File::create(&log_path).map_err(|e| format!("Could not write the log {log_path}: {e}"))?;
+        let errors = log.try_clone().map_err(|e| e.to_string())?;
+        let mut run = std::process::Command::new("bash");
+        run.arg("-lc").arg(&command).current_dir(&cwd).stdin(std::process::Stdio::null()).stdout(log).stderr(errors);
+        // Its own process group: stop signals the whole tree and nothing else.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut run, 0);
+        let mut child = run.spawn().map_err(|e| format!("Could not start command: {e}"))?;
+        let pid = child.id();
+        // Collect its exit, or it stays a zombie that looks alive.
+        std::thread::spawn(move || child.wait());
+        Ok(format!("running · pid {pid} · log {log_path}"))
     };
     match aio::rt().spawn_blocking(task).await {
         Ok(r) => r,
@@ -2740,29 +2867,12 @@ async fn blocking_write(
     }
 }
 
+/// Whether a process works inside a project's folder (a recycled pid does not).
 #[cfg(not(target_arch = "wasm32"))]
-async fn blocking_run(cwd: String, command: String, log_path: String) -> Result<String, String> {
-    let task = move || {
-        let _ = std::fs::remove_file(&log_path);
-        let log_q = log_path.replace('\'', "'\\''");
-        // setsid puts the command in its own process group so stop can signal the whole tree safely.
-        let script =
-            format!("setsid bash -lc '{}' > '{}' 2>&1 < /dev/null & echo $!", command.replace('\'', "'\\''"), log_q);
-        let out = std::process::Command::new("bash")
-            .arg("-lc")
-            .arg(&script)
-            .current_dir(&cwd)
-            .output()
-            .map_err(|e| format!("Could not start command: {e}"))?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-        }
-        let pid = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Ok(format!("running · pid {pid} · log {}", log_path))
-    };
-    match aio::rt().spawn_blocking(task).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
+fn runs_in(folder: &str, pid: i32) -> bool {
+    match (std::fs::canonicalize(folder), std::fs::read_link(format!("/proc/{pid}/cwd"))) {
+        (Ok(folder), Ok(cwd)) => cwd.starts_with(folder),
+        _ => false,
     }
 }
 
@@ -2783,17 +2893,11 @@ async fn blocking_stop(cwd: String, pid: i32) -> Result<String, String> {
             .arg(format!("kill -{sig} -- -{pid} 2>/dev/null || kill -{sig} -- {pid} 2>/dev/null"))
             .status();
     }
-    fn owns_cwd(cwd: &str, pid: i32) -> bool {
-        match (std::fs::canonicalize(cwd), std::fs::read_link(format!("/proc/{pid}/cwd"))) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        }
-    }
     let task = move || {
         if pid <= 0 || !std::path::Path::new(&format!("/proc/{pid}")).exists() {
             return Ok(format!("not running · pid {pid} already exited"));
         }
-        if !owns_cwd(&cwd, pid) {
+        if !runs_in(&cwd, pid) {
             return Err(format!("Refusing to stop pid {pid}: its working directory no longer matches this project"));
         }
         // Only signal a process group we created (setsid makes its PGID equal to its PID).
@@ -2813,7 +2917,7 @@ async fn blocking_stop(cwd: String, pid: i32) -> Result<String, String> {
             std::thread::sleep(Duration::from_millis(150));
         }
         // Escalate only when the same process still sits in the project folder.
-        if owns_cwd(&cwd, pid) {
+        if runs_in(&cwd, pid) {
             signal_group(pid, "KILL");
             std::thread::sleep(Duration::from_millis(200));
         }
@@ -2844,25 +2948,41 @@ async fn blocking_health(port: u16) -> String {
     }
 }
 
+/// What a started command is doing: whether it still runs in the project's folder, and the end of its log.
 #[cfg(not(target_arch = "wasm32"))]
-async fn blocking_read_tail(log_path: String) -> Result<String, String> {
+pub(crate) async fn watch_run(project_id: String, cwd: String, status: String) -> (bool, String) {
     let task = move || {
-        let data = std::fs::read_to_string(&log_path).map_err(|e| format!("No log yet at {log_path}: {e}"))?;
-        let max = 12_000usize;
-        if data.len() > max {
-            let mut start = data.len() - max;
-            while !data.is_char_boundary(start) {
-                start -= 1;
-            }
-            Ok(format!("…\n{}", &data[start..]))
-        } else {
-            Ok(data)
-        }
+        let alive = parse_run_pid(&status).is_some_and(|pid| runs_in(&cwd, pid));
+        (alive, read_tail(&run_log_path(&project_id), 12_000).unwrap_or_default())
     };
-    match aio::rt().spawn_blocking(task).await {
-        Ok(r) => r,
-        Err(e) => Err(e.to_string()),
-    }
+    aio::rt().spawn_blocking(task).await.unwrap_or_default()
+}
+
+/// The last `max` bytes of a file as text, without reading the rest.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_tail(path: &str, max: u64) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(max)))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(if len > max {
+        format!("…\n{}", text.split_once('\n').map(|(_, t)| t).unwrap_or(&text))
+    } else {
+        text.into_owned()
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_log_path(project_id: &str) -> String {
+    aio::paths::app_dirs()
+        .map(|d| d.logs.clone())
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join(format!("run-{project_id}.log"))
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -2871,12 +2991,8 @@ async fn blocking_scan(_path: String) -> ScanOutcome {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn blocking_write(
-    _root: String,
-    _changes: Vec<(String, String)>,
-    _moves: Vec<(String, String)>,
-) -> Result<usize, String> {
-    Err("Source patching is available in the desktop app".into())
+async fn blocking_write(_root: String, _edits: Vec<SourceEdit>) -> Result<usize, String> {
+    Err("source patching is available in the desktop app".into())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -2895,8 +3011,13 @@ async fn blocking_health(_port: u16) -> String {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn blocking_read_tail(_log_path: String) -> Result<String, String> {
-    Err("Run logs are available in the desktop app".into())
+pub(crate) async fn watch_run(_project_id: String, _cwd: String, _status: String) -> (bool, String) {
+    (false, String::new())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn run_log_path(_project_id: &str) -> String {
+    String::new()
 }
 
 #[aio::methods]
@@ -2916,7 +3037,7 @@ impl Javis {
         self.projects.retain(|p| p.source != "builtin");
         let mut merged = examples;
         merged.append(&mut self.projects);
-        self.projects = merged;
+        self.projects = merged.into();
         if self.view.is_empty() {
             self.view = "overview".into();
         }
@@ -2926,16 +3047,20 @@ impl Javis {
             self.active = first.id.clone();
         }
         self.booted = true;
+        self.analysis = ANALYSIS;
         self.busy = false;
         self.notice = format!("Loaded {} enterprise examples — pick a project to explore", self.projects.len());
     }
 
     /// Fresh mount over restored state: drop transient scan/run status and show a ready notice.
-    pub fn resume(&mut self) {
+    /// Local projects are read again, so what is shown is what is on disk now.
+    pub fn resume(&mut self, cx: &Cx) {
         self.busy = false;
-        self.run_project = String::new();
-        self.run_status = String::new();
-        self.run_log = String::new();
+        // A command outlives the window: keep it, and the overview finds out whether it still runs.
+        if parse_run_pid(&self.run_status).is_none() {
+            self.run_project = String::new();
+            self.run_status = String::new();
+        }
         self.source_line = 0;
         self.nav_back.clear();
         self.nav_forward.clear();
@@ -2943,6 +3068,25 @@ impl Javis {
             Some(p) => format!("Reopened {} — {} projects ready", p.name, self.projects.len()),
             None => format!("{} projects ready — pick a project to explore", self.projects.len()),
         };
+        // Examples analyzed by an older version are analyzed again.
+        if self.analysis != ANALYSIS {
+            self.analysis = ANALYSIS;
+            self.restore_examples();
+            self.notice = "Updated the built-in examples for this version".into();
+        }
+        let local: Vec<(String, String)> =
+            self.projects.iter().filter(|p| p.source == "disk").map(|p| (p.id.clone(), p.path.clone())).collect();
+        if !local.is_empty() {
+            cx.run(
+                Effect::new("scan", move |h: Handle<Javis>| async move {
+                    for (id, path) in local {
+                        let outcome = blocking_scan(path).await;
+                        _ = h.rescanned(id, outcome, String::new());
+                    }
+                })
+                .timeout(Duration::from_secs(90)),
+            );
+        }
     }
 
     /// Restore the built-in examples while keeping scanned local projects.
@@ -2951,7 +3095,7 @@ impl Javis {
         let mut disk: Vec<Project> = self.projects.iter().filter(|p| p.source != "builtin").cloned().collect();
         let mut all = analyzer::all_examples();
         all.append(&mut disk);
-        self.projects = all;
+        self.projects = all.into();
         if !self.projects.iter().any(|p| p.id == active)
             && let Some(first) = self.projects.first()
         {
@@ -3057,6 +3201,7 @@ impl Javis {
     }
 
     /// Called by the scan effect with the files read from disk (pure analysis here).
+    #[redact]
     pub fn scanned(&mut self, id: String, path: String, outcome: ScanOutcome) {
         self.busy = false;
         if !outcome.error.is_empty() {
@@ -3069,6 +3214,7 @@ impl Javis {
         let resolved = if outcome.path.trim().is_empty() { path } else { outcome.path };
         let canonical = analyzer::id_for_path(&resolved);
         let name = folder_name(&resolved);
+        let limited = outcome.files.len() >= analyzer::MAX_FILES;
         let mut project =
             analyzer::analyze_project(canonical.clone(), name.clone(), resolved.clone(), "disk".into(), outcome.files);
         if project.description.contains("application ·") || project.description.is_empty() {
@@ -3083,7 +3229,14 @@ impl Javis {
             .position(|p| p.id == canonical || p.id == id || (p.source == "disk" && p.path == resolved));
         let was_active = existing.is_some_and(|pos| self.projects[pos].id == self.active) || self.active == id;
         if let Some(pos) = existing {
-            self.projects[pos] = project;
+            let old = &self.projects[pos];
+            if old.run_custom {
+                project.run_custom = true;
+                project.run_command = old.run_command.clone();
+            }
+            if *old != project {
+                self.projects[pos] = project;
+            }
         } else {
             self.projects.push(project);
         }
@@ -3105,9 +3258,43 @@ impl Javis {
         let p = self.project(&self.active).cloned().unwrap_or_default();
         let verb = if existing.is_some() && was_active { "Refreshed" } else { "Loaded" };
         self.notice = format!(
-            "{verb} {name} — {} entities, {} beans, {} endpoints",
-            p.stats.entities, p.stats.beans, p.stats.endpoints
+            "{verb} {name} — {} entities, {} beans, {} endpoints{}",
+            p.stats.entities,
+            p.stats.beans,
+            p.stats.endpoints,
+            if limited { format!(" · only the first {} files were read", analyzer::MAX_FILES) } else { String::new() }
         );
+    }
+
+    /// Called after an edit wrote (or refused to write) source files, with the folder read again.
+    #[redact]
+    pub fn rescanned(&mut self, project_id: String, outcome: ScanOutcome, msg: String) {
+        let (active, shown, busy) = (self.active.clone(), self.notice.clone(), self.busy);
+        if outcome.error.is_empty() && self.projects.iter().any(|p| p.id == project_id) {
+            // Another project's selection is not this one's to check.
+            let other = (active != project_id).then(|| (self.selection.clone(), self.source_line));
+            self.active = project_id.clone();
+            self.scanned(project_id, outcome.path.clone(), outcome);
+            self.active = active;
+            self.busy = busy;
+            if let Some((selection, line)) = other {
+                self.selection = selection;
+                self.source_line = line;
+            }
+        }
+        self.notice = if msg.is_empty() { shown } else { msg };
+    }
+
+    /// Change the command that starts a local project; an empty one goes back to the detected command.
+    pub fn set_run_command(&mut self, project_id: String, command: String) -> aio::Result {
+        let command = command.trim().to_string();
+        let Some(p) = self.project_mut(&project_id) else { reject!("project not found") };
+        ensure!(p.source == "disk", "Built-in examples cannot be run");
+        ensure!(!command.is_empty(), "Enter a command");
+        p.run_custom = true;
+        p.run_command = command;
+        self.notice = "Run command saved".into();
+        Ok(())
     }
 
     pub fn refresh_project(&mut self, cx: &Cx, project_id: String) -> aio::Result {
@@ -3142,7 +3329,6 @@ impl Javis {
         if self.run_project == project_id {
             self.run_project = String::new();
             self.run_status = String::new();
-            self.run_log = String::new();
         }
         if self.active == project_id {
             self.active = self.projects.first().map(|p| p.id.clone()).unwrap_or_default();
@@ -3165,6 +3351,11 @@ impl Javis {
             let Some(eidx) = proj.entities.iter().position(|e| e.id == entity_id) else { reject!("entity not found") };
             let old = proj.entities[eidx].name.clone();
             ensure!(old != new_name, "Already named {old}");
+            ensure!(
+                declaring_files(&proj.files, &old) <= 1,
+                "Several classes are named {old} — rename this one in your editor"
+            );
+            let package = proj.entities[eidx].package.clone();
             ensure!(!proj.entities.iter().any(|e| e.name == new_name), "Another entity is already named {new_name}");
             let is_disk = proj.source == "disk";
             ensure!(!is_disk || !proj.beans.iter().any(|b| b.name == new_name), "A bean is already named {new_name}");
@@ -3191,13 +3382,16 @@ impl Javis {
             if moving {
                 moves.push((old_file.clone(), new_file.clone()));
             }
+            let before = proj.files.clone();
             let mut changes: Vec<(String, String)> = Vec::new();
             if is_disk {
-                for f in &mut proj.files {
+                for f in proj.files.iter_mut() {
                     if f.path.ends_with(".java") || f.path.ends_with(".sql") || f.path.ends_with(".xml") {
                         let mut replaced = f.content.clone();
                         if f.path.ends_with(".java") {
-                            replaced = replace_java_identifier(&replaced, &old, &new_name);
+                            if names_project_type(&f.content, &package, &old) {
+                                replaced = replace_java_identifier(&replaced, &old, &new_name);
+                            }
                         } else if f.path.ends_with(".sql") {
                             if let Some((old_t, new_t)) = &implicit_table_rename {
                                 replaced = patch_sql_table(&replaced, old_t, new_t);
@@ -3340,20 +3534,9 @@ impl Javis {
                 sel.id = replace_word(&sel.id, &old, &new_name);
             }
             if !changes.is_empty() || !moves.is_empty() {
-                let root = proj.path.clone();
                 let old_c = old.clone();
                 let new_c = new_name.clone();
-                cx.run(
-                    Effect::new("write_sources", move |h: Handle<Javis>| async move {
-                        let result = blocking_write(root, changes, moves).await;
-                        let (ok, msg) = match result {
-                            Ok(n) => (true, format!("Saved {n} file(s) for rename {old_c} → {new_c}")),
-                            Err(e) => (false, format!("Rename applied in workspace, but writing source failed: {e}")),
-                        };
-                        _ = h.patched(ok, msg);
-                    })
-                    .timeout(Duration::from_secs(30)),
-                );
+                save_sources(cx, proj, &before, changes, moves, format!("for rename {old_c} → {new_c}"));
                 msg = format!("Renamed {old} → {new_name} · writing source…");
             } else {
                 msg = format!("Renamed {old} → {new_name} in workspace");
@@ -3381,6 +3564,7 @@ impl Javis {
             let Some(eidx) = proj.entities.iter().position(|e| e.id == entity_id) else { reject!("entity not found") };
             let entity_name = proj.entities[eidx].name.clone();
             let table_name = proj.entities[eidx].table.clone();
+            let sql_tables = tables_of(proj, eidx);
             let efile = proj.entities[eidx].file.clone();
             let Some(fidx) = proj.entities[eidx].fields.iter().position(|f| f.name == field_name) else {
                 reject!("field not found")
@@ -3426,9 +3610,10 @@ impl Javis {
                 })
                 .collect();
             let is_disk = proj.source == "disk";
+            let before = proj.files.clone();
             let mut changes = Vec::new();
             if is_disk {
-                for f in &mut proj.files {
+                for f in proj.files.iter_mut() {
                     let path = f.path.clone();
                     let mut replaced = if f.path == efile {
                         let with_accessors = replace_field_accessors(&f.content, &entity_name, &old, &new_name);
@@ -3441,7 +3626,9 @@ impl Javis {
                     } else if f.path.ends_with(".java") {
                         replace_entity_accessors(&f.content, &entity_name, &old, &new_name)
                     } else if f.path.ends_with(".sql") && rename_sql_col {
-                        patch_sql_column(&f.content, &table_name, &old_col, &new_col)
+                        sql_tables
+                            .iter()
+                            .fold(f.content.clone(), |sql: String, t| patch_sql_column(&sql, t, &old_col, &new_col))
                     } else {
                         f.content.clone()
                     };
@@ -3496,19 +3683,8 @@ impl Javis {
                 sel.id = format!("table:{table_name}#{new_col}");
             }
             if !changes.is_empty() {
-                let root = proj.path.clone();
                 let new_c = new_name.clone();
-                cx.run(
-                    Effect::new("write_sources", move |h: Handle<Javis>| async move {
-                        let result = blocking_write(root, changes, Vec::new()).await;
-                        let (ok, msg) = match result {
-                            Ok(n) => (true, format!("Saved {n} file(s) — field renamed to {new_c}")),
-                            Err(e) => (false, format!("Field rename applied in workspace; source write failed: {e}")),
-                        };
-                        _ = h.patched(ok, msg);
-                    })
-                    .timeout(Duration::from_secs(30)),
-                );
+                save_sources(cx, proj, &before, changes, Vec::new(), format!("field renamed to {new_c}"));
                 msg = format!("Renamed field {old} → {new_name} · writing source…");
             } else {
                 msg = format!("Renamed field {old} → {new_name} in workspace");
@@ -3529,15 +3705,17 @@ impl Javis {
             let efile = proj.entities[eidx].file.clone();
             let old_table = proj.entities[eidx].table.clone();
             let ename = proj.entities[eidx].name.clone();
+            ensure!(analyzer::is_persistent(&proj.entities[eidx]), "{ename} has no table of its own");
             ensure!(old_table != new_table, "Table is already named {old_table}");
             ensure!(
                 !proj.tables.iter().any(|t| t.name == new_table && t.entity != ename),
                 "Another table is already named {new_table}"
             );
             let is_disk = proj.source == "disk";
+            let before = proj.files.clone();
             let mut changes = Vec::new();
             if is_disk {
-                for f in &mut proj.files {
+                for f in proj.files.iter_mut() {
                     let replaced = if f.path == efile {
                         patch_table_name(&f.content, &new_table)
                     } else if f.path.ends_with(".sql") {
@@ -3567,19 +3745,8 @@ impl Javis {
             }
             rename_table_in_flows(proj, &old_table, &new_table);
             if !changes.is_empty() {
-                let root = proj.path.clone();
                 let new_c = new_table.clone();
-                cx.run(
-                    Effect::new("write_sources", move |h: Handle<Javis>| async move {
-                        let result = blocking_write(root, changes, Vec::new()).await;
-                        let (ok, msg) = match result {
-                            Ok(n) => (true, format!("Saved {n} file(s) — table renamed to {new_c}")),
-                            Err(e) => (false, format!("Table rename applied in workspace; source write failed: {e}")),
-                        };
-                        _ = h.patched(ok, msg);
-                    })
-                    .timeout(Duration::from_secs(30)),
-                );
+                save_sources(cx, proj, &before, changes, Vec::new(), format!("table renamed to {new_c}"));
                 msg = format!("Renamed table {old_table} → {new_table} · writing source…");
             } else {
                 msg = format!("Renamed table {old_table} → {new_table} in workspace");
@@ -3608,11 +3775,16 @@ impl Javis {
             let entity_name = proj.entities[eidx].name.clone();
             let efile = proj.entities[eidx].file.clone();
             let table_name = proj.entities[eidx].table.clone();
+            let sql_tables = tables_of(proj, eidx);
             let Some(fidx) = proj.entities[eidx].fields.iter().position(|f| f.name == field_name) else {
                 reject!("field not found")
             };
             let old_col = proj.entities[eidx].fields[fidx].column.clone();
             ensure!(old_col != new_column, "Column is already named {old_col}");
+            ensure!(
+                !proj.entities[eidx].fields[fidx].on_getter,
+                "{field_name} is mapped on its getter — edit it there"
+            );
             if let Some(t) = proj.tables.iter().find(|t| t.name == table_name) {
                 ensure!(
                     !t.columns.iter().any(|c| c.name != old_col && c.name.eq_ignore_ascii_case(&new_column)),
@@ -3626,15 +3798,18 @@ impl Javis {
                 reject!("Relation {field_name} has no column on {table_name} — rename the owning side instead");
             }
             let is_disk = proj.source == "disk";
+            let before = proj.files.clone();
             let mut changes = Vec::new();
             let quoted_new = format!("\"{new_column}\"");
             let ann_name = if rel.is_some() { "JoinColumn" } else { "Column" };
             if is_disk {
-                for f in &mut proj.files {
+                for f in proj.files.iter_mut() {
                     let replaced = if f.path == efile {
                         patch_annotation_attr(&f.content, &field_name, ann_name, "name", &quoted_new)
                     } else if f.path.ends_with(".sql") {
-                        patch_sql_column(&f.content, &table_name, &old_col, &new_column)
+                        sql_tables
+                            .iter()
+                            .fold(f.content.clone(), |sql: String, t| patch_sql_column(&sql, t, &old_col, &new_column))
                     } else {
                         f.content.clone()
                     };
@@ -3661,19 +3836,8 @@ impl Javis {
                 sel.id = new_col_sel;
             }
             if !changes.is_empty() {
-                let root = proj.path.clone();
                 let new_c = new_column.clone();
-                cx.run(
-                    Effect::new("write_sources", move |h: Handle<Javis>| async move {
-                        let result = blocking_write(root, changes, Vec::new()).await;
-                        let (ok, msg) = match result {
-                            Ok(n) => (true, format!("Saved {n} file(s) — column renamed to {new_c}")),
-                            Err(e) => (false, format!("Column rename applied in workspace; source write failed: {e}")),
-                        };
-                        _ = h.patched(ok, msg);
-                    })
-                    .timeout(Duration::from_secs(30)),
-                );
+                save_sources(cx, proj, &before, changes, Vec::new(), format!("column renamed to {new_c}"));
                 msg = format!("Renamed column {old_col} → {new_column} · writing source…");
             } else {
                 msg = format!("Renamed column {old_col} → {new_column} in workspace");
@@ -3717,6 +3881,10 @@ impl Javis {
                 "nullable" | "unique" | "generated" => {}
                 other => reject!("Unknown field property {other}"),
             }
+            ensure!(
+                !proj.entities[eidx].fields[fidx].on_getter,
+                "{field_name} is mapped on its getter — edit it there"
+            );
             let flag = value == "true";
             match prop.as_str() {
                 "nullable" => proj.entities[eidx].fields[fidx].nullable = flag,
@@ -3743,11 +3911,12 @@ impl Javis {
                     _ => {}
                 }
             }
+            let before = proj.files.clone();
             let mut changes = Vec::new();
             if proj.source == "disk" {
                 let val = if flag { "true" } else { "false" };
                 let ann_name = if rel.is_some() { "JoinColumn" } else { "Column" };
-                for f in &mut proj.files {
+                for f in proj.files.iter_mut() {
                     if f.path != efile {
                         continue;
                     }
@@ -3767,18 +3936,9 @@ impl Javis {
             if changes.is_empty() {
                 msg = format!("{field_name}.{prop} = {value} in workspace");
             } else {
-                let root = proj.path.clone();
                 let fname = field_name.clone();
                 let prop_c = prop.clone();
-                cx.run(
-                    Effect::new("write_sources", move |h: Handle<Javis>| async move {
-                        match blocking_write(root, changes, Vec::new()).await {
-                            Ok(n) => _ = h.patched(true, format!("Saved {n} file(s) — {fname}.{prop_c} updated")),
-                            Err(e) => _ = h.patched(false, format!("Updated in workspace; source write failed: {e}")),
-                        }
-                    })
-                    .timeout(Duration::from_secs(30)),
-                );
+                save_sources(cx, proj, &before, changes, Vec::new(), format!("{fname}.{prop_c} updated"));
                 msg = format!("{field_name}.{prop} = {value} · writing source…");
             }
         }
@@ -3811,10 +3971,11 @@ impl Javis {
                 ep.method,
                 new_path
             );
+            let before = proj.files.clone();
             let mut changes = Vec::new();
             if proj.source == "disk" {
                 let mut patched_file = false;
-                for f in &mut proj.files {
+                for f in proj.files.iter_mut() {
                     if f.path == ep.file {
                         let Some(replaced) = patch_endpoint_path(&f.content, &ep.handler, &ep.path, &new_path) else {
                             reject!(
@@ -3873,19 +4034,8 @@ impl Javis {
                 sel.id = format!("{new_flow_id}#{rest}");
             }
             if !changes.is_empty() {
-                let root = proj.path.clone();
                 let new_c = new_path.clone();
-                cx.run(
-                    Effect::new("write_sources", move |h: Handle<Javis>| async move {
-                        let result = blocking_write(root, changes, Vec::new()).await;
-                        let (ok, msg) = match result {
-                            Ok(n) => (true, format!("Saved {n} file(s) — endpoint path set to {new_c}")),
-                            Err(e) => (false, format!("Endpoint updated in workspace; source write failed: {e}")),
-                        };
-                        _ = h.patched(ok, msg);
-                    })
-                    .timeout(Duration::from_secs(30)),
-                );
+                save_sources(cx, proj, &before, changes, Vec::new(), format!("endpoint path set to {new_c}"));
                 msg = format!("Renamed endpoint {} → {} · writing source…", ep.path, new_path);
             } else {
                 msg = format!("Renamed endpoint {} → {} in workspace", ep.path, new_path);
@@ -3906,6 +4056,11 @@ impl Javis {
             let Some(bidx) = proj.beans.iter().position(|b| b.id == bean_id) else { reject!("bean not found") };
             let old = proj.beans[bidx].name.clone();
             ensure!(old != new_name, "Already named {old}");
+            ensure!(
+                declaring_files(&proj.files, &old) <= 1,
+                "Several classes are named {old} — rename this one in your editor"
+            );
+            let package = proj.beans[bidx].package.clone();
             ensure!(!proj.beans.iter().any(|b| b.name == new_name), "Another bean is already named {new_name}");
             let is_disk = proj.source == "disk";
             ensure!(
@@ -3927,12 +4082,17 @@ impl Javis {
             if moving {
                 moves.push((old_file.clone(), new_file.clone()));
             }
+            let before = proj.files.clone();
             let mut changes = Vec::new();
             if is_disk {
-                for f in &mut proj.files {
+                for f in proj.files.iter_mut() {
                     if f.path.ends_with(".java") || f.path.ends_with(".xml") {
                         let replaced = if f.path.ends_with(".java") {
-                            replace_java_identifier(&f.content, &old, &new_name)
+                            if names_project_type(&f.content, &package, &old) {
+                                replace_java_identifier(&f.content, &old, &new_name)
+                            } else {
+                                f.content.clone()
+                            }
                         } else {
                             replace_word(&f.content, &old, &new_name)
                         };
@@ -4019,19 +4179,8 @@ impl Javis {
                 sel.id = replace_word(&sel.id, &old, &new_name);
             }
             if !changes.is_empty() || !moves.is_empty() {
-                let root = proj.path.clone();
                 let new_c = new_name.clone();
-                cx.run(
-                    Effect::new("write_sources", move |h: Handle<Javis>| async move {
-                        let result = blocking_write(root, changes, moves).await;
-                        let (ok, msg) = match result {
-                            Ok(n) => (true, format!("Saved {n} file(s) — renamed bean to {new_c}")),
-                            Err(e) => (false, format!("Bean rename applied in workspace; source write failed: {e}")),
-                        };
-                        _ = h.patched(ok, msg);
-                    })
-                    .timeout(Duration::from_secs(30)),
-                );
+                save_sources(cx, proj, &before, changes, moves, format!("renamed bean to {new_c}"));
                 msg = format!("Renamed bean {old} → {new_name} · writing source…");
             } else {
                 msg = format!("Renamed bean {old} → {new_name} in workspace");
@@ -4053,6 +4202,13 @@ impl Javis {
             let file = proj.configs[cidx].file.clone();
             let new_value = new_value.trim().to_string();
             ensure!(!new_value.is_empty(), "Value cannot be empty");
+            ensure!(!new_value.contains(['\n', '\r']), "Value must be a single line");
+            ensure!(
+                proj.source != "disk"
+                    || (!key.contains('[')
+                        && proj.configs.iter().filter(|c| c.key == key && c.file == file).count() == 1),
+                "{key} is a list item or appears more than once in {file} — edit it in the file"
+            );
             let category = proj.configs[cidx].category.clone();
             proj.configs[cidx].value = new_value.clone();
             let key_lower = key.to_ascii_lowercase();
@@ -4086,9 +4242,10 @@ impl Javis {
                 proj.server_port = new_value.clone();
             }
             let is_disk = proj.source == "disk";
+            let before = proj.files.clone();
             let mut changes = Vec::new();
             if is_disk {
-                for f in &mut proj.files {
+                for f in proj.files.iter_mut() {
                     if f.path == file {
                         let replaced = patch_config_value(&f.content, &key, &new_value);
                         if replaced != f.content {
@@ -4101,19 +4258,8 @@ impl Javis {
             }
             refresh_stats_loc(proj);
             if !changes.is_empty() {
-                let root = proj.path.clone();
                 let key_c = key.clone();
-                cx.run(
-                    Effect::new("write_sources", move |h: Handle<Javis>| async move {
-                        let result = blocking_write(root, changes, Vec::new()).await;
-                        let (ok, msg) = match result {
-                            Ok(n) => (true, format!("Saved {n} file(s) — config {key_c} updated")),
-                            Err(e) => (false, format!("Config updated in workspace; source write failed: {e}")),
-                        };
-                        _ = h.patched(ok, msg);
-                    })
-                    .timeout(Duration::from_secs(30)),
-                );
+                save_sources(cx, proj, &before, changes, Vec::new(), format!("config {key_c} updated"));
                 msg = format!("Updated {key} · writing source…");
             } else {
                 msg = format!("Updated {key} in workspace");
@@ -4121,10 +4267,6 @@ impl Javis {
         }
         self.notice = msg;
         Ok(())
-    }
-
-    pub fn patched(&mut self, _ok: bool, msg: String) {
-        self.notice = msg;
     }
 
     pub fn open_endpoint_flow(&mut self, endpoint_id: String) -> aio::Result {
@@ -4172,16 +4314,18 @@ impl Javis {
             "Built-in examples are embedded snapshots — scan a local project folder to run it"
         );
         ensure!(
+            !project.run_command.is_empty(),
+            "No build file was found to start this project with — enter a run command first"
+        );
+        ensure!(
             !self.has_active_run(),
             "A command is already running for this session — stop it, read the log or wait"
         );
         let cwd = project.path.clone();
         let command = project.run_command.clone();
-        let log_path =
-            std::env::temp_dir().join(format!("javis-run-{}.log", project.id)).to_string_lossy().into_owned();
+        let log_path = run_log_path(&project.id);
         self.run_project = project_id.clone();
         self.run_status = format!("starting · {command}");
-        self.run_log = String::new();
         self.notice = format!("Launching: {command}");
         let pid = project_id.clone();
         cx.run(
@@ -4270,36 +4414,9 @@ impl Javis {
         }
     }
 
-    pub fn read_run_log(&mut self, cx: &Cx, project_id: String) -> aio::Result {
-        let Some(project) = self.project(&project_id) else { reject!("project not found") };
-        ensure!(project.source == "disk", "Only local projects have a run log");
-        ensure!(
-            !self.has_active_run() || self.run_project == project_id,
-            "Another project is running — open it to read its log"
-        );
-        let log_path =
-            std::env::temp_dir().join(format!("javis-run-{}.log", project.id)).to_string_lossy().into_owned();
-        let pid = project_id.clone();
-        cx.run(
-            Effect::new("read_log", move |h: Handle<Javis>| async move {
-                let text = blocking_read_tail(log_path).await.unwrap_or_else(|e| e);
-                _ = h.run_log_loaded(pid, text);
-            })
-            .timeout(Duration::from_secs(15)),
-        );
-        Ok(())
-    }
-
-    pub fn run_log_loaded(&mut self, project_id: String, text: String) {
-        self.run_project = project_id;
-        self.run_log = text;
-        self.notice = "Run log refreshed".into();
-    }
-
     pub fn clear_run(&mut self) {
         self.run_project = String::new();
         self.run_status = String::new();
-        self.run_log = String::new();
     }
 }
 
@@ -4352,7 +4469,7 @@ mod tests {
         assert_eq!(h.state().projects.iter().filter(|p| p.source == "builtin").count(), 10);
         assert!(!h.state().active.is_empty());
         assert_eq!(h.state().view, "overview");
-        for p in &h.state().projects {
+        for p in h.state().projects.iter() {
             assert!(p.stats.entities >= 4, "{}", p.name);
             assert!(p.stats.endpoints >= 3, "{}", p.name);
         }
@@ -4371,7 +4488,11 @@ mod tests {
         assert!(!h.state().busy);
         assert!(h.state().run_project.is_empty());
         assert!(h.state().run_status.is_empty());
-        assert!(h.state().run_log.is_empty());
+        h.run_started(h.state().active.clone(), "running · pid 4242 · log x".into()).unwrap();
+        h.resume().unwrap();
+        assert_eq!(h.state().run_status, "running · pid 4242 · log x", "a started command survives a restart");
+        h.clear_run().unwrap();
+        h.resume().unwrap();
         assert_eq!(h.state().notice, "Reopened Core Banking Ledger — 10 projects ready");
     }
 
@@ -5218,20 +5339,27 @@ mod tests {
         assert!(!ui.disabled("run-project"));
         assert!(ui.disabled("stop-project"), "Stop must stay disabled until a run is recorded");
 
-        let active_id = HANDLE.read_untracked().state().active.clone();
-        let run_id = active_id.clone();
-        ui.run(move || {
-            let _ = act!(run_started(run_id, "running · pid 4242 · log /tmp/x".into()));
-        });
+        let id = HANDLE.read_untracked().state().active.clone();
+        let start = |ui: &mut TestUi, command: &str| {
+            let (id, command) = (id.clone(), command.to_string());
+            ui.run(move || {
+                let _ = act!(set_run_command(id, command));
+            });
+            ui.click("run-project");
+        };
+        start(&mut ui, "echo server-up; exec sleep 30");
+        ui.until_contains("run-log", "server-up");
         assert!(ui.disabled("run-project"), "Run must lock while a command is running");
-        assert!(!ui.disabled("stop-project"), "Stop must unlock when a run is running");
-
-        let stop_id = active_id.clone();
-        ui.run(move || {
-            let _ = act!(run_stopped(stop_id, "stopped · pid 4242".into()));
-        });
+        ui.click("stop-project");
+        ui.until_contains("run-status", "stopped");
         assert!(!ui.disabled("run-project"), "Run must unlock after stop");
         assert!(ui.disabled("stop-project"), "Stop must lock after stop");
+        // a command that ends by itself is noticed without asking
+        start(&mut ui, "echo boom; exit 3");
+        ui.until_contains("run-status", "exited");
+        ui.until_contains("run-log", "boom");
+        assert!(!ui.disabled("run-project"));
+        _ = std::fs::remove_file(run_log_path(&id));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6171,6 +6299,186 @@ mod tests {
         assert_eq!(f3.size, f3.content.len() as u32, "size refreshed after removing @Path");
         assert_eq!(p3.stats.loc, p3.files.iter().map(|f| f.lines).sum::<u32>());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A small project on disk, scanned; the folder is removed when the guard drops.
+    struct OnDisk(std::path::PathBuf);
+    impl Drop for OnDisk {
+        fn drop(&mut self) {
+            _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    impl OnDisk {
+        fn new(name: &str, files: &[(&str, &str)]) -> Self {
+            let root = std::env::temp_dir().join(format!("javis-{name}-{}", std::process::id()));
+            _ = std::fs::remove_dir_all(&root);
+            for (path, content) in files {
+                let file = root.join(path);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, content).unwrap();
+            }
+            Self(root)
+        }
+        fn read(&self, path: &str) -> String {
+            std::fs::read_to_string(self.0.join(path)).unwrap()
+        }
+        fn scan(&self) -> (TestCells, Handle<Javis>, String) {
+            let mut t = TestCells::new();
+            let h = t.cell::<Javis>();
+            h.scan_path(self.0.to_string_lossy().into_owned()).unwrap();
+            t.settle();
+            let id = h.state().active.clone();
+            (t, h, id)
+        }
+    }
+
+    #[test]
+    fn an_edit_never_overwrites_a_file_changed_since_the_scan() {
+        let item = "src/main/java/demo/Item.java";
+        let source = "package demo;\n@Entity\npublic class Item {\n    @Id Long id;\n    String title;\n}\n";
+        let user = "package demo;\npublic class Use { Item item; }\n";
+        let dir = OnDisk::new("stale", &[(item, source), ("src/main/java/demo/Use.java", user)]);
+        let (mut t, h, id) = dir.scan();
+        let edited = source.replace("String title;", "String title;\n    int added;");
+        std::fs::write(dir.0.join(item), &edited).unwrap();
+        h.rename_entity(id.clone(), "entity:Item".into(), "Product".into()).unwrap();
+        t.settle();
+        assert_eq!(dir.read(item), edited, "the person's change is kept");
+        assert_eq!(dir.read("src/main/java/demo/Use.java"), user, "all files or none");
+        assert!(h.state().notice.starts_with("Nothing was written"), "{}", h.state().notice);
+        // the model went back to what is on disk, so the same edit now works
+        let entity = h.state().project(&id).unwrap().entities[0].clone();
+        assert!(entity.name == "Item" && entity.fields.iter().any(|f| f.name == "added"));
+        h.rename_entity(id, "entity:Item".into(), "Product".into()).unwrap();
+        t.settle();
+        assert!(h.state().notice.starts_with("Saved 2 file(s)"), "{}", h.state().notice);
+        assert!(dir.read("src/main/java/demo/Product.java").contains("int added;"));
+        assert!(!dir.0.join(item).exists());
+    }
+
+    #[test]
+    fn a_restart_reads_local_projects_again() {
+        let dir = OnDisk::new("restart", &[("src/main/resources/application.properties", "server.port=1\n")]);
+        let (mut t, h, id) = dir.scan();
+        h.set_active(id.clone()).unwrap();
+        std::fs::write(dir.0.join("src/main/resources/application.properties"), "server.port=2\n").unwrap();
+        h.resume().unwrap();
+        t.settle();
+        assert_eq!(h.state().project(&id).unwrap().server_port, "2");
+        assert!(h.state().active == id && !h.state().busy);
+        // a folder that is gone keeps what was read last
+        std::fs::remove_dir_all(&dir.0).unwrap();
+        h.resume().unwrap();
+        t.settle();
+        assert_eq!(h.state().project(&id).unwrap().server_port, "2");
+    }
+
+    #[test]
+    fn a_background_rescan_keeps_the_selection_of_the_open_project() {
+        let dir = OnDisk::new("background", &[("src/main/java/a/A.java", "package a; @Service public class A {}")]);
+        let (mut t, h, _) = dir.scan();
+        h.boot().unwrap();
+        let open = h.state().projects[0].clone();
+        h.set_active(open.id.clone()).unwrap();
+        h.focus("entities".into(), "entity".into(), open.entities[0].id.clone()).unwrap();
+        h.resume().unwrap();
+        t.settle();
+        assert_eq!(h.state().active, open.id);
+        assert_eq!(h.state().selection.id, open.entities[0].id);
+    }
+
+    #[test]
+    fn a_large_file_is_edited_whole() {
+        let path = "src/main/java/demo/Big.java";
+        let filler = "    // padding padding padding padding padding\n".repeat(4000);
+        let source = format!(
+            "package demo;\n@Entity\n@Table(name = \"big\")\npublic class Big {{\n    @Id Long id;\n{filler}}}\n"
+        );
+        assert!(source.len() > 150_000);
+        let dir = OnDisk::new("large", &[(path, &source)]);
+        let (mut t, h, id) = dir.scan();
+        h.set_table_name(id, "entity:Big".into(), "huge".into()).unwrap();
+        t.settle();
+        assert_eq!(dir.read(path), source.replace("\"big\"", "\"huge\""));
+    }
+
+    #[test]
+    fn a_failed_write_puts_every_file_back() {
+        let dir = OnDisk::new("rollback", &[("a.txt", "a"), ("b.txt", "b")]);
+        let edit = |path: &str, from: &str, before: &str| SourceEdit {
+            path: path.into(),
+            from: from.into(),
+            before: before.into(),
+            after: "new".into(),
+        };
+        // the second target's folder does not exist, so its write fails after the first succeeded
+        let r = write_edits(&dir.0, &[edit("a.txt", "a.txt", "a"), edit("missing/b.txt", "b.txt", "b")]);
+        assert!(r.is_err());
+        assert_eq!((dir.read("a.txt"), dir.read("b.txt")), ("a".into(), "b".into()));
+        assert!(write_edits(&dir.0, &[edit("b.txt", "a.txt", "a")]).is_err(), "a rename never replaces a file");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 2, "no temporary files stay");
+    }
+
+    #[test]
+    fn a_class_rename_leaves_other_classes_of_that_name_alone() {
+        let order = "package shop;\n@Entity\npublic class Order {\n    @Id Long id;\n}\n";
+        let config =
+            "package shop;\nimport org.springframework.core.annotation.Order;\n@Order(1)\npublic class Setup {}\n";
+        let dir = OnDisk::new(
+            "names",
+            &[("src/main/java/shop/Order.java", order), ("src/main/java/shop/Setup.java", config)],
+        );
+        let (mut t, h, id) = dir.scan();
+        h.rename_entity(id.clone(), "entity:Order".into(), "Purchase".into()).unwrap();
+        t.settle();
+        assert_eq!(dir.read("src/main/java/shop/Setup.java"), config, "Spring's @Order is not ours");
+        assert!(dir.read("src/main/java/shop/Purchase.java").contains("class Purchase"));
+
+        let twin =
+            OnDisk::new("twins", &[("a/src/main/java/a/Order.java", order), ("b/src/main/java/b/Order.java", order)]);
+        let (_t, h, id) = twin.scan();
+        assert!(h.rename_entity(id, "entity:Order".into(), "Purchase".into()).is_err(), "ambiguous names are refused");
+    }
+
+    #[test]
+    fn repeated_yaml_keys_are_not_edited_blindly() {
+        let yml = "server:\n  port: 1\n---\nserver:\n  port: 2\n";
+        let dir = OnDisk::new("yaml", &[("src/main/resources/application.yml", yml)]);
+        let (_t, h, id) = dir.scan();
+        let second = h.state().project(&id).unwrap().configs[1].id.clone();
+        assert!(h.update_config(id, second, "3".into()).is_err());
+        assert_eq!(dir.read("src/main/resources/application.yml"), yml);
+    }
+
+    #[test]
+    fn a_custom_run_command_starts_logs_exits_and_survives_a_rescan() {
+        let dir = OnDisk::new("run", &[("Main.java", "class Main { public static void main(String[] a) {} }")]);
+        let (mut t, h, id) = dir.scan();
+        assert!(h.run_project(id.clone()).is_err(), "nothing to run without a build file");
+        h.set_run_command(id.clone(), "echo hello-run; exec sleep 30".into()).unwrap();
+        h.refresh_project(id.clone()).unwrap();
+        t.settle();
+        assert_eq!(h.state().project(&id).unwrap().run_command, "echo hello-run; exec sleep 30");
+        h.run_project(id.clone()).unwrap();
+        t.settle();
+        let status = h.state().run_status.clone();
+        assert!(status.starts_with("running · pid"), "{status}");
+        let watch = || {
+            let run = watch_run(id.clone(), dir.0.to_string_lossy().into_owned(), status.clone());
+            aio::rt().block_on(run)
+        };
+        let until = |want: &dyn Fn(&(bool, String)) -> bool| {
+            (0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(50));
+                want(&watch())
+            })
+        };
+        assert!(until(&|(alive, log)| *alive && log.contains("hello-run")), "{:?}", watch());
+        h.stop_project(id.clone()).unwrap();
+        t.settle();
+        assert!(h.state().run_status.starts_with("stopped"), "{}", h.state().run_status);
+        assert!(until(&|(alive, _)| !alive));
+        _ = std::fs::remove_file(run_log_path(&id));
     }
 
     #[test]
