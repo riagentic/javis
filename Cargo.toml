@@ -18,18 +18,18 @@ license.workspace = true
 repository.workspace = true
 description.workspace = true
 
-# aio-rs from git: a clone builds anywhere, Cargo.lock pins the commit.
+# aio-rs from crates.io: a clone builds anywhere, Cargo.lock pins the exact release.
 # `ax pin` says which; `ax pin <version>` moves it.
 [dependencies]
-aio = { package = "aio-rs", git = "https://github.com/riagentic/aio-rs", tag = "v0.7.2", features = ["kit", "outbound"] }
+aio = { package = "aio-rs", version = "0.8.2", features = ["kit", "outbound"] }
 
 # `aio::testing` for the tests alone: the app's own builds leave it out.
 [dev-dependencies]
-aio = { package = "aio-rs", git = "https://github.com/riagentic/aio-rs", tag = "v0.7.2", features = ["testing"] }
+aio = { package = "aio-rs", version = "0.8.2", features = ["testing"] }
 
 # The browser build (`ax dev --web`, `ax build --web`): aio in the page.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-aio = { package = "aio-rs", git = "https://github.com/riagentic/aio-rs", tag = "v0.7.2", features = ["web"] }
+aio = { package = "aio-rs", version = "0.8.2", features = ["web"] }
 wasm-bindgen = "0.2"
 
 [profile.release]
