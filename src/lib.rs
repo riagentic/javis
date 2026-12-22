@@ -5,7 +5,7 @@
 pub mod analyzer;
 pub mod examples;
 pub mod model;
-
+pub mod report;
 pub mod ui;
 
 use aio::ui::prelude::*;

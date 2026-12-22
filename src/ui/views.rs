@@ -138,6 +138,7 @@ pub fn OverviewView(project: Project, search: String) -> View {
     let command_saved = p.run_command.clone();
     let command_run = p.run_command.clone();
     let pid_command = pid.clone();
+    let report_of = p.clone();
     let run_status = part(|s| &s.run_status);
     let run_project = part(|s| &s.run_project);
     rsx! {
@@ -159,6 +160,9 @@ pub fn OverviewView(project: Project, search: String) -> View {
                         button { class: "btn primary", "data-t": "explore-entities", onclick: move |_| act!(set_view("entities".into())), "Explore entities →" }
                         button { class: "btn", "data-t": "explore-er", onclick: move |_| act!(set_view("er".into())), "ER diagram" }
                         button { class: "btn", "data-t": "explore-flows", onclick: move |_| act!(set_view("flows".into())), "Request flows" }
+                        button { class: "btn", "data-t": "export-report", title: "Save this analysis as Markdown with diagrams", onclick: move |_| {
+                            aio::ui::save_file(&format!("{}.md", report_of.id), "text/markdown", crate::report::markdown(&report_of).as_bytes());
+                        }, "Export report" }
                     }
                 }
 

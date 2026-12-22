@@ -93,7 +93,7 @@ pub fn Inspector(project: Option<Project>) -> View {
                         }
                         "endpoint" => {
                             match p.endpoints.iter().find(|e| e.id == s.id).cloned() {
-                                Some(e) => rsx! { EndpointInspector { key: "{e.id}", project_id: p.id.clone(), endpoint: e.clone(), beans: p.beans.clone() } },
+                                Some(e) => rsx! { EndpointInspector { key: "{e.id}", project_id: p.id.clone(), endpoint: e.clone(), beans: p.beans.clone(), curl: crate::report::curl(&p, &e) } },
                                 None => rsx! { MissingInspector { key: "missing-endpoint", what: "endpoint" } },
                             }
                         }
@@ -621,7 +621,7 @@ fn BeanInspector(project_id: String, bean: Bean, beans: Vec<Bean>) -> View {
 }
 
 #[component]
-fn EndpointInspector(project_id: String, endpoint: Endpoint, beans: Vec<Bean>) -> View {
+fn EndpointInspector(project_id: String, endpoint: Endpoint, beans: Vec<Bean>, curl: String) -> View {
     let path = signal(|| endpoint.path.clone());
     let e = endpoint;
     let controller_is_bean = beans.iter().any(|b| b.name == e.controller);
@@ -660,6 +660,13 @@ fn EndpointInspector(project_id: String, endpoint: Endpoint, beans: Vec<Bean>) -
                         aio::kit::toast("Opened request flow", aio::kit::Tone::Info);
                     }
                 }, "Open sequence diagram →" }
+            }
+            div { class: "inspector-section",
+                h4 { "Try it" }
+                div { class: "command-box", code { "data-t": "endpoint-curl", title: "{curl}", "{curl}" } }
+                button { class: "btn small", "data-t": "copy-curl", onclick: move |_| { let text = curl.clone(); spawn(async move {
+                    if aio::ui::window::copy(&text).await { aio::kit::toast("curl command copied", aio::kit::Tone::Success); } else { aio::kit::toast("Clipboard unavailable", aio::kit::Tone::Error); }
+                }); }, "Copy curl" }
             }
             div { class: "inspector-section",
                 h4 { "Handler" }
